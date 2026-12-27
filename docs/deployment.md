@@ -2,13 +2,15 @@
 
 ## Run an acknowledged job
 
-Build with `make build java`. In one terminal start **one** of these equivalent journal consumers. Use a dedicated journal path for this job. The example descriptor selects Python. To run the Java alternative, set the sink runtime to Java in your copy before the first run.
+Build with `make build blood-sdk java`. In one terminal start **one** of these equivalent journal consumers. Use a dedicated journal path for this job. The example descriptor selects Python. If you choose another language, set the sink runtime to `Java` or `Blood` in a copy of the descriptor before the first run.
 
 ```sh
 mkdir -p .state
-PYTHONPATH=sdk/python python3 examples/python/journal.py 127.0.0.1 7430 .state/journal.log
+PYTHONPATH=sdk/python python3 examples/python/launcher.py journal 127.0.0.1 7430 .state/journal.log
 # Java alternative
-java -cp .build/java Journal 127.0.0.1 7430 .state/journal.log
+java -cp .build/java Launcher journal 127.0.0.1 7430 .state/journal.log
+# Blood alternative
+.build/grid-usage journal 127.0.0.1 7430 .state/journal.log
 ```
 
 In a second terminal, run the coordinator once on a fresh state directory.
@@ -39,9 +41,9 @@ Use an isolated network. Each command below runs in a separate terminal from the
 ```sh
 .build/millrace worker 127.0.0.1:7411
 .build/millrace worker 127.0.0.1:7412
-PYTHONPATH=sdk/python python3 examples/python/normalize.py 127.0.0.1 7421
-PYTHONPATH=sdk/python python3 examples/python/scale.py 127.0.0.1 7422
+PYTHONPATH=sdk/python python3 examples/python/launcher.py normalize 127.0.0.1 7421
+PYTHONPATH=sdk/python python3 examples/python/launcher.py scale 127.0.0.1 7422
 .build/millrace run examples/jobs/cluster.json .state < examples/data/input.ndjson
 ```
 
-For Java, run `Normalize` and `Scale` from `.build/java` on the corresponding ports and declare both stages as Java. Add the `sink` field from [reliable.json](../examples/jobs/reliable.json) before starting a new job for at-least-once delivery. [Python](../sdk/python/millrace.py) and [Java](../sdk/java/io/millrace/Operator.java) support both transforms and sinks. A transform returns an event, or returns `None` or `null` to drop it. Use pure deterministic transforms. A sink callback returns after a durable write and raises or throws on failure. Do not enqueue a write in memory and return early.
+For Java, replace `PYTHONPATH=sdk/python python3 examples/python/launcher.py` with `java -cp .build/java Launcher`. For Blood, use `.build/grid-usage`. Keep the `normalize` and `scale` arguments and set the runtime of each stage and any sink to the chosen language. Add the `sink` field from [reliable.json](../examples/jobs/reliable.json) before starting a new job for at-least-once delivery. [Blood](../sdk/blood/operators.blood), [Python](../sdk/python/millrace.py) and [Java](../sdk/java/io/millrace/Operator.java) support both transforms and sinks. A transform returns an event, or returns `.None`, `None` or `null` to drop it. Use pure deterministic transforms. A sink callback returns after a durable write and raises or throws on failure. Do not enqueue a write in memory and return early.

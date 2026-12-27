@@ -1,0 +1,136 @@
+namespace millrace_sdk
+
+priv const MAX_FRAME: u64 = 8_388_608
+
+priv fn valid_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false }
+    for c in s.chars() {
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95) { return false }
+    }
+    true
+}
+
+priv fn valid_event(e: Event) -> bool {
+    if e.key.is_empty() || e.key.len() > 128 || e.ts > 253402300799999 { return false }
+    for c in e.key.chars() { if c < 32 || c == 127 { return false } }
+    true
+}
+
+priv fn transform(op: Operator, body: str) -> str fails { Fault } {
+    let result = "OK\t${op_name(op)}\n"
+    let rows = body.lines()
+    if rows.len() > 8192 { fail bad("too many records") }
+    for line in rows {
+        let cols = line.split("\t")
+        if cols.len() != 3 { fail bad("expected timestamp, value and key") }
+        let event = Event {
+            ts: std.num.parse_u64(cols[0]) ?? fail bad("invalid timestamp"),
+            value: std.num.parse_i64(cols[1]) ?? fail bad("invalid value"),
+            key: cols[2].clone()
+        }
+        if !valid_event(event) { fail bad("invalid input event") }
+        if apply_event(op, move event) is .Some(e) {
+            if !valid_event(e) { fail bad("invalid output event") }
+            result.push("${e.ts}\t${e.value}\t${e.key}\n")
+        }
+    }
+    move result
+}
+
+@derive(std.Json)
+priv struct ReceiptHeader { job: str, offset: u64 }
+
+priv fn dispatch(p: Pipeline, sink_name: str, config: str, frame: str) -> str
+    needs { SinkOperator } fails { Fault }
+{
+    let end = frame.find("\n") ?? fail bad("missing header")
+    let header = frame[0..end].clone().split("\t")
+    let body = frame[end + 1..frame.len()].clone()
+    if header.len() == 2 && header[0] == "MR1" && frame.ends_with("\n") {
+        for op in p.stages {
+            if op_name(op) == header[1] { return transform(op, body)? }
+        }
+    }
+    if header.len() == 3 && header[0] == "S1" && !sink_name.is_empty() && header[1] == sink_name {
+        let id = header[2]
+        let parts = id.split("/")
+        if parts.len() != 3 || !valid_id(parts[0]) || !valid_id(parts[1]) || (std.num.parse_u64(parts[2]) ?? 0) == 0 {
+            fail bad("invalid delivery ID")
+        }
+        let receipt = std.json.decode<ReceiptHeader>(body) ?? fail bad("invalid receipt")
+        if receipt.job != parts[0] || receipt.offset != (std.num.parse_u64(parts[2]) ?? 0) ||
+            body.contains("\n") || body.contains("\r") { fail bad("receipt does not match delivery ID") }
+        SinkOperator.write(config, id, body)?
+        return "ACK\t$id\n"
+    }
+    fail bad("unknown operator or protocol")
+}
+
+priv fn send_frame(fd: std.os.Fd, body: str)
+    needs { std.sys.Net } fails { Fault }
+{
+    if body.len() > MAX_FRAME { fail bad("frame exceeds 8 MiB") }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 4)
+    out.push_u32_be(body.len().to_u32())
+    out.push_str(body)
+    std.sys.Net.send(fd, out) ?? fail bad("socket send failed")
+}
+
+priv fn read_frame(fd: std.os.Fd) -> str needs { std.sys.Net } fails { Fault } {
+    let buf = std.bytes.Bytes.new()
+    let size = 4u64
+    for pass in 0u64..2u64 {
+        while buf.len() < size {
+            let left = size - buf.len()
+            let got = std.sys.Net.recv_upto(fd, mut buf, left) ?? fail bad("socket receive failed")
+            if got == 0 { fail bad("incomplete frame") }
+        }
+        if pass == 0 {
+            size = std.bytes.load_u32_be(buf, 0).to_u64()
+            if size == 0 || size > MAX_FRAME { fail bad("invalid frame length") }
+            buf.clear()
+        }
+    }
+    buf.to_str() ?? fail bad("invalid UTF-8")
+}
+
+priv linear struct Request { frame: str, response: std.sync.Sink<str> }
+
+priv fn reader(listener: std.os.Fd, queue: std.sync.Channel<Request>)
+    needs { std.sys.Net, std.tasks.Tasks, std.sys.Stdio } fails { Fault }
+{
+    loop {
+        let fd = std.sys.Net.accept(listener) ?? fail bad("accept failed")
+        defer std.sys.Net.close_quiet(move fd)
+        try {
+            let frame = with_timeout(std.time.seconds(3)) { read_frame(fd)? }
+            let reply = std.sync.Channel.new<str>(1)
+            defer std.sync.Channel.release(move reply)
+            let request = Request { frame: move frame, response: reply.sink() }
+            match queue.send(move request) {
+                .Err(err) => {
+                    let item = match move err { .Closed { item } => move item, .Full { item } => move item }
+                    let Request { frame: _, response } = move item
+                    std.sync.Sink.release(move response)
+                    return
+                }
+                .Ok(_) => {}
+            }
+            let data = reply.recv() ?? continue
+            with_timeout(std.time.seconds(3)) { send_frame(fd, data)? }
+        } catch {
+            Fault { message } => std.sys.Stdio.eprintln("pipeline: $message")
+            std.tasks.Timeout { .. } => std.sys.Stdio.eprintln("pipeline: timeout")
+        }
+    }
+}
+
+priv fn serve_all(listener: std.os.Fd, queue: std.sync.Channel<Request>)
+    needs { std.sys.Net, std.tasks.Tasks, std.sys.Stdio }
+{
+    defer std.sync.Channel.close(queue)
+    try {
+        let _ = all { reader(listener, queue)?, reader(listener, queue)?,
+                      reader(listener, queue)?, reader(listener, queue)? }
+    } catch { Fault { message } => std.sys.Stdio.eprintln(message) }
+}

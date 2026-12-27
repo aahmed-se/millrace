@@ -2,7 +2,6 @@ import io.millrace.FilterOperator;
 import io.millrace.KeyByOperator;
 import io.millrace.MapOperator;
 import io.millrace.Pipeline;
-import java.util.Arrays;
 import java.util.Locale;
 
 /** Site/device key. Convert tenths of °F to tenths of °C, then sum excess heat. */
@@ -41,17 +40,14 @@ public final class SensorAlerts {
         @Override public String key(Event e) { return e.key().split("/")[0].toLowerCase(Locale.ROOT); }
     }
 
-    public static void main(String[] args) throws Exception {
+    public static Pipeline pipeline() {
         long threshold = 800;
-        var pipeline = new Pipeline("thermal-alerts", "v1")
-            .then(new ValidProbe(), new ToCelsius(), new Above(threshold),
-                  new ExcessHeat(threshold), new BySite())
-            .window(10000, 8);
-        var workers = Arrays.asList(args).subList(1, args.length);
-        if (args[0].startsWith("--journal=")) {
-            pipeline.to(new Journal(java.nio.file.Path.of(args[0].substring("--journal=".length())))).host(workers);
-        } else {
-            pipeline.host(workers, args[0]);
-        }
+        return new Pipeline("thermal-alerts", "v1")
+            .then(new ValidProbe()).named("Check probe").output("probes.valid")
+            .then(new ToCelsius()).named("To Celsius").output("celsius")
+            .then(new Above(threshold)).named("Above 80°C").output("alerts.hot")
+            .then(new ExcessHeat(threshold)).named("Excess heat").output("excess")
+            .then(new BySite()).named("By site").output("alerts.site")
+            .window(10000, 8).named("Site totals").output("heat.10s");
     }
 }

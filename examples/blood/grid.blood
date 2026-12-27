@@ -1,0 +1,36 @@
+namespace grid_usage
+
+// The source emits one 10 Wh pulse count per zone/meter key.
+priv fn normalize(e: millrace_sdk.Event) -> Option<millrace_sdk.Event> {
+    let key = std.text.lower(e.key.trim())
+    if key.is_empty() || e.value < 0 { return .None }
+    .Some(millrace_sdk.Event { key, ts: e.ts, value: e.value })
+}
+
+priv fn valid_meter(e: millrace_sdk.Event) -> bool {
+    let parts = e.key.split("/")
+    parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() && e.value <= 1000000
+}
+
+priv fn watt_hours(e: millrace_sdk.Event) -> Option<millrace_sdk.Event> {
+    if e.value < 0 || e.value > std.i64.MAX / 10 { return .None }
+    .Some(millrace_sdk.Event { key: e.key.clone(), ts: e.ts, value: e.value * 10 })
+}
+
+priv fn zone(e: millrace_sdk.Event) -> str {
+    e.key.split("/")[0].clone()
+}
+
+priv fn grid() -> millrace_sdk.Pipeline {
+    millrace_sdk.Pipeline { job: "grid-usage" }
+        .then(.Map { name: "normalize", apply: normalize })
+        .named("Clean meters").output("meters.clean")
+        .then(.Filter { name: "valid-meter", keep: valid_meter })
+        .named("Valid meter").output("meters.valid")
+        .then(.Map { name: "watt-hours", apply: watt_hours })
+        .named("Watt hours").output("usage.wh")
+        .then(.KeyBy { name: "by-zone", key: zone })
+        .named("By zone").output("usage.zone")
+        .window(5000, 8)
+        .named("Zone totals").output("energy.5s")
+}

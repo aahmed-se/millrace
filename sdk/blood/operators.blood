@@ -1,0 +1,109 @@
+namespace millrace_sdk
+
+pub struct Event { key: str, ts: u64, value: i64 }
+pub struct Fault { message: str }
+priv fn bad(move message: str) -> Fault { Fault { message } }
+
+// Function values are capture-free. A map can omit a record, a predicate can
+// only keep or drop it, and key selection preserves its timestamp and value.
+pub enum Operator {
+    Map { name: str, apply: fn(Event) -> Option<Event> }
+    Filter { name: str, keep: fn(Event) -> bool }
+    KeyBy { name: str, key: fn(Event) -> str }
+}
+
+// An attached sink is a Blood service. A failed write withholds the ACK.
+pub shareable service SinkOperator default Unconfigured {
+    fn write(config: str, delivery_id: str, receipt: str) fails { Fault }
+}
+
+priv layer Unconfigured: SinkOperator {
+    fn write(config: str, delivery_id: str, receipt: str) fails { Fault } {
+        fail bad("provide a SinkOperator layer before attaching a sink")
+    }
+}
+
+pub struct Pipeline {
+    job: str
+    revision: str = "v1"
+    stages: Vec<Operator> = []
+    labels: Vec<Label> = []
+    current: str = "@input"
+    // Empty arguments would otherwise look like omitted fields once serialized.
+    empty_label: bool = false
+    width: u64 = 1000
+    shards: u64 = 4
+}
+
+pub struct Attached { plan: Pipeline, name: str, config: str }
+
+pub fn Pipeline.then(move p: Pipeline, move op: Operator) -> Pipeline {
+    p.current = op_name(op)
+    p.stages.push(move op)
+    move p
+}
+
+pub fn Pipeline.window(move p: Pipeline, milliseconds: u64, shards: u64) -> Pipeline {
+    p.current = "@window"
+    p.width = milliseconds
+    p.shards = shards
+    move p
+}
+
+pub fn Pipeline.to(move p: Pipeline, move name: str, move config: str) -> Attached {
+    p.current = "@sink"
+    Attached { plan: move p, name: move name, config: move config }
+}
+
+priv fn op_name(op: Operator) -> str {
+    match op {
+        .Map { name, .. } => name.clone()
+        .Filter { name, .. } => name.clone()
+        .KeyBy { name, .. } => name.clone()
+    }
+}
+
+priv fn op_kind(op: Operator) -> str {
+    match op {
+        .Map { .. } => "map"
+        .Filter { .. } => "filter"
+        .KeyBy { .. } => "keyBy"
+    }
+}
+
+priv fn apply_event(op: Operator, move event: Event) -> Option<Event> {
+    match op {
+        .Map { apply, .. } => apply(event).clone()
+        .Filter { keep, .. } => if keep(event) { .Some(move event) } else { .None }
+        .KeyBy { key, .. } => .Some(Event { key: key(event).clone(), ts: event.ts, value: event.value })
+    }
+}
+
+priv fn label_index(mut p: Pipeline) -> u64 {
+    for i in 0..p.labels.len() {
+        if p.labels[i].operator == p.current { return i }
+    }
+    p.labels.push(Label { operator: p.current.clone() })
+    p.labels.len() - 1
+}
+
+pub fn Pipeline.named(move p: Pipeline, move name: str) -> Pipeline {
+    let i = label_index(mut p)
+    if name.is_empty() { p.empty_label = true }
+    p.labels[i].name = move name
+    move p
+}
+
+pub fn Pipeline.output(move p: Pipeline, move stream: str) -> Pipeline {
+    let i = label_index(mut p)
+    if stream.is_empty() { p.empty_label = true }
+    p.labels[i].stream = move stream
+    move p
+}
+
+pub fn Attached.named(move a: Attached, move name: str) -> Attached {
+    let i = label_index(mut a.plan)
+    if name.is_empty() { a.plan.empty_label = true }
+    a.plan.labels[i].name = move name
+    move a
+}

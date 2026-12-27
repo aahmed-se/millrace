@@ -9,6 +9,7 @@ See [cluster coordination and recovery](../cluster.md#coordination-and-recovery)
 | Component | Responsibility |
 | --- | --- |
 | [Coordinator](../../engine/flow.blood) | Runs a single batch through the transform and window barriers |
+| [Operator hosts](../operators.md) | Run the named transforms and sinks for one language per pipeline |
 | [Worker](../../engine/reduce.blood) | Computes one shard from supplied prior state and events |
 | [Delivery](../../engine/delivery.blood) | Resumes an interrupted batch or resends a committed receipt |
 | [Agent](../../engine/agent.blood) | Hosts a reducer and runs assigned coordinator slots |
@@ -19,7 +20,7 @@ See [reliability and capacity](limits.md), [Jet design notes](jet.md) and [the p
 
 ## Standalone input contract
 
-One newline-delimited JSON batch advances a single ordered source. Offsets start at 1 and increase by one. Send the next batch only after receiving a successful receipt. Retain the original bytes until then. The source can retry the same final offset with the same decoded contents and receive the saved receipt. A gap, a conflicting replay or a stale offset fails. Changing the job, semantic revision, window width, shard count or stage and sink names invalidates the plan. Keep the same logical job identity across retries. Use a fresh identity and state directory for a new computation.
+One newline-delimited JSON batch advances a single ordered source. Offsets start at 1 and increase by one. Send the next batch only after receiving a successful receipt. Retain the original bytes until then. The source can retry the same final offset with the same decoded contents and receive the saved receipt. A gap, a conflicting replay or a stale offset fails. Changing the job, semantic revision, window width, shard count or stage and sink IDs invalidates the plan. Display names and output stream labels travel with the job descriptor and stay out of checkpoints and data frames. Keep the same logical job identity across retries. Use a fresh identity and state directory for a new computation.
 
 ```json
 {"offset":1,"watermark":1000,"events":[{"key":"east","ts":300,"value":7}]}

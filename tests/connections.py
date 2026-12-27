@@ -36,3 +36,4 @@ def check(language):
 if __name__ == "__main__":
     check("python")
     check("java")
+    check("blood")

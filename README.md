@@ -1,6 +1,6 @@
 # Millrace
 
-A stream processor written in [Blood](https://github.com/anomalyco/blood). Write a pipeline in **Python or Java**, group records by key, and compute counts and sums in event-time windows. Run locally with one binary or distribute work across Blood agents coordinated by [oxia-blood](https://github.com/aahmed-se/oxia-blood).
+A stream processor written in [Blood](https://github.com/anomalyco/blood). Write a pipeline in **Blood, Python or Java**, group records by key, and compute counts and sums in event-time windows. Run locally with one binary or distribute work across Blood agents coordinated by [oxia-blood](https://github.com/aahmed-se/oxia-blood).
 
 ```mermaid
 flowchart LR
@@ -32,13 +32,25 @@ Continue with the [hands-on tutorial](docs/tutorial.md) to inspect a checkpoint,
 | Command | What to look for |
 | --- | --- |
 | `make demo` | Normalize and scale measurements with two Blood reducers |
+| `make example-blood` | Convert meter pulses and journal 250 Wh with the native Blood SDK |
 | `make example-python` | Validate orders, apply discounts and journal 1,201 cents for east |
 | `make example-java` | Convert temperatures and journal 250 tenths of a degree of excess heat |
-| `make dashboard` | Inspect both jobs and hover over connections to see records |
+| `make dashboard` | Inspect all three jobs and hover over named streams to see records |
 | `make cluster-dashboard` | Run three agents and adjust operator instances with Oxia |
 | `make help` | List build, test and benchmark targets |
 
 The live demos serve the [dashboard](http://127.0.0.1:7431/) on loopback. They use synthetic data and disposable state. The cluster demo needs an [Oxia server executable and the Blood client](docs/build.md#optional-oxia-adapter). Stop a demo with Ctrl+C.
+
+## Name operators and streams
+
+In the [Blood pipeline](examples/blood/grid.blood), the ID `watt-hours` stays stable for routing, recovery and scaling. The dashboard shows **Watt hours** on the operator and **usage.wh** on its outgoing connection.
+
+```blood
+.then(.Map { name: "watt-hours", apply: watt_hours })
+.named("Watt hours").output("usage.wh")
+```
+
+The [Python](examples/python/checkout.py) and [Java](examples/java/SensorAlerts.java) builders use the same naming methods. Each language has a single example launcher. Operator files contain the business logic and pipeline composition.
 
 ## How it works
 
@@ -52,7 +64,7 @@ The live demos serve the [dashboard](http://127.0.0.1:7431/) on loopback. They u
 | Start here | Continue with |
 | --- | --- |
 | [Build and test](docs/build.md) | [Runnable examples](examples/README.md) · [Tutorial](docs/tutorial.md) |
-| [Python and Java operators](docs/operators.md) | [Standalone deployment](docs/deployment.md) · [Cluster setup](docs/cluster.md) |
+| [Blood, Python and Java operators](docs/operators.md) | [Standalone deployment](docs/deployment.md) · [Cluster setup](docs/cluster.md) |
 | [Dashboard](docs/dashboard.md) | [Measurement and benchmarks](docs/benchmarks.md) |
 | [Design and recovery](docs/design/README.md) | [Current limits](docs/design/limits.md) · [Jet design notes](docs/design/jet.md) · [Transport proposal](docs/design/transport.md) |
 

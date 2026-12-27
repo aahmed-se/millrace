@@ -188,7 +188,7 @@ def main():
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--cluster", help="read the named Oxia cluster and shared state")
     mode.add_argument("--cluster-demo", action="store_true", help="temporary Oxia and three Blood agents")
-    mode.add_argument("--demo", action="store_true", help="run both live examples using disposable state")
+    mode.add_argument("--demo", action="store_true", help="run all three live examples using disposable state")
     p.add_argument("--sources", type=Path, help="opt-in source catalog for local clients")
     p.add_argument("--preview", action="store_true", help="expose opt-in record samples on loopback")
     p.add_argument("--controls", action="store_true", help="enable local cluster scaling requests")

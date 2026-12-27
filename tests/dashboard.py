@@ -26,8 +26,13 @@ def attached_sinks():
         for language, name, event, total in [
             ("python", "checkout-revenue", row("east/one/10", 1000), 900),
             ("java", "thermal-alerts", row("a/one", 2120), 200),
+            ("blood", "grid-usage", row("east/m1", 18), 180),
         ]:
             child = pipeline(stack, root, ["local"], language, attached=True)
+            job = json.loads((root / f"{name}.json").read_text())
+            sink, = (item for item in job["labels"] if item["operator"] == "@sink")
+            assert sink["name"] == "Local journal" and not sink.get("stream")
+            assert job["sink"]["name"] == "journal"
             result = submit(child, 1, 10000, [event])
             assert result["closed"][0]["sum"] == total
             assert submit(child, 1, 10000, [event]) == result
@@ -35,12 +40,12 @@ def attached_sinks():
             assert len(records) == 1
             delivery, saved = records[0].split("\t", 1)
             assert delivery == f"{name}/v1/1" and json.loads(saved) == result
-    print("PASS Python and Java attached .to(sink) operators and replay")
+    print("PASS Blood, Python and Java attached .to(sink) operators and replay")
 
 
 def run():
     with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
-        checkout, thermal = stack.enter_context(applications(tmp, automatic=False))
+        checkout, thermal, grid = stack.enter_context(applications(tmp, automatic=False))
         monitor = Monitor(Path(tmp))
         web = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Handler))
         web.monitor = monitor
@@ -53,7 +58,7 @@ def run():
         web.sources = catalog(ROOT / "dashboard.sources.json")
         with urlopen(base + "/api/sources", timeout=5) as response:
             entries = json.load(response)
-        assert len(entries) == 15
+        assert len(entries) == 22
         for item in entries:
             lines = (ROOT / item["file"]).read_text().splitlines()
             first = item["first"] - 1
@@ -62,11 +67,14 @@ def run():
         snippets = {x["symbol"]: x["code"] for x in entries}
         assert "100 - pct" in snippets["ApplyDiscount"] and "ByRegion" not in snippets["ApplyDiscount"]
         assert "Math.round" in snippets["ToCelsius"] and "Above" not in snippets["ToCelsius"]
+        assert "e.value * 10" in snippets["watt_hours"] and "Fs.sync" in snippets["write"]
         assert "late.push" in snippets["reduce"]
         # Inputs intentionally include sensitive-looking sentinel keys. The monitor omits them.
         orders = [row(" EAST /private-shop/10", 1000), row("east/b/25", 401),
                   row("west/c/105", 500), row("invalid", 100)]
         probes = [row("Rack1/p1", 2120), row("rack1/p2", 1850), row("x/p3", 1760), row("x/p4", 7000)]
+        c = submit(grid, 1, 5000, [row("east/m1", 18), row("east/m2", 7)])
+        assert c["closed"] == [dict(key="east", start=0, end=5000, count=2, sum=250)]
         a = submit(checkout, 1, 5000, orders)
         b = submit(thermal, 1, 10000, probes)
         assert a["closed"] == [dict(key="east", start=0, end=5000, count=2, sum=1201)]
@@ -81,7 +89,15 @@ def run():
         with urlopen(base + "/api/jobs", timeout=5) as response:
             raw = response.read()
         assert b"private-shop" not in raw and b"rack1" not in raw
-        p, j = json.loads(raw)["jobs"]
+        p, g, j = json.loads(raw)["jobs"]
+        assert g["job"]["job"] == "grid-usage"
+        for sample, operator, name, stream in [(p, "net-cents", "Net cents", "orders.net"),
+                                              (g, "watt-hours", "Watt hours", "usage.wh"),
+                                              (j, "above-80c", "Above 80°C", "alerts.hot")]:
+            labels = {l["operator"]: l for l in sample["job"]["labels"]}
+            assert labels[operator] == dict(operator=operator, name=name, stream=stream)
+            assert labels["@window"]["stream"]
+        assert {op["runtime"] for op in g["job"]["stages"]} == {"Blood"}
         assert len(p["job"]["stages"]) == 4 and len(j["job"]["stages"]) == 5
         assert [op["kind"] for op in p["job"]["stages"]] == ["map", "filter", "map", "keyBy"]
         assert [op["kind"] for op in j["job"]["stages"]] == ["filter", "map", "filter", "map", "keyBy"]
@@ -102,7 +118,7 @@ def run():
             assert error.code == 404
         else:
             raise AssertionError("checkpoint URL was served")
-        print("PASS Python and Java composed pipelines, window values, metadata-only HTTP API, rate and replay")
+        print("PASS Blood, Python and Java composed pipelines, window values, metadata-only HTTP API, rate and replay")
 
 
 if __name__ == "__main__":

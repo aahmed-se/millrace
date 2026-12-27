@@ -13,6 +13,9 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "examples"))
+from launchers import launcher
+
 BIN = ROOT / ".build/millrace"
 HOST = "127.0.0.1"
 ENV = {k: v for k, v in os.environ.items() if k not in (
@@ -106,8 +109,7 @@ def cluster(root, stack, language="python"):
     procs = [stack.enter_context(service([BIN, "worker", addr], n))
              for addr, n in zip(addrs[:2], ports[:2])]
     for operation, n in zip(("normalize", "scale"), ports[2:]):
-        cmd = ([sys.executable, f"examples/python/{operation}.py"] if language == "python" else
-               ["java", "-cp", ".build/java", operation.title()])
+        cmd = launcher(language, operation)
         procs.append(stack.enter_context(service([*cmd, HOST, str(n)], n)))
     spec = json.loads((ROOT / "examples/jobs/cluster.json").read_text())
     spec["workers"] = addrs[:2]
@@ -173,6 +175,24 @@ def local_test():
         ]:
             job.run(data, error=err)
         assert job.inspect()["batch"] == b
+        job.spec["labels"] = [dict(operator="@input", name="Raw input", stream="events"),
+                              dict(operator="@window", name="Totals", stream="results")]
+        job.save()
+        assert job.run(b) == [y]  # Presentation metadata leaves the durable plan intact.
+        job.spec["labels"][1]["stream"] = "events"
+        job.save()
+        job.run(b, error="duplicate output stream")
+        for labels, reason in [
+            ([dict(operator="@sink", name="Missing")], "unknown operator"),
+            ([dict(operator="missing", stream="orders")], "unknown operator"),
+            ([dict(operator="@input", name="x" * 65)], "invalid or duplicate operator label"),
+            ([dict(operator="@input", name="raw"), dict(operator="@input", stream="raw")],
+             "invalid or duplicate operator label"),
+        ]:
+            job.spec["labels"] = labels
+            job.save()
+            job.run(b, error=reason)
+        job.spec.pop("labels")
         job.spec["revision"] = "v2"
         job.save()
         job.run(b, error="job semantics changed")

@@ -1,5 +1,4 @@
 """Region/store/discount-percent encoded in key, gross cents in value."""
-import sys
 from millrace import Event, FilterOperator, KeyByOperator, MapOperator, Pipeline
 
 
@@ -27,15 +26,10 @@ class ByRegion(KeyByOperator):
         return event.key.split("/")[0]
 
 
-pipeline = (Pipeline("checkout-revenue")
-            .then(Standardize("standardize"), ValidOrder("valid-order"),
-                  ApplyDiscount("net-cents"), ByRegion("by-region"))
-            .window(5000, shards=8))
-
-
-if __name__ == "__main__":
-    if sys.argv[1].startswith("--journal="):
-        from journal import Journal
-        pipeline.to(Journal(sys.argv[1].split("=", 1)[1])).host(sys.argv[2:])
-    else:
-        pipeline.host(sys.argv[2:], dict(name="journal", replicas=[sys.argv[1]], runtime="Python", kind="sink"))
+def checkout() -> Pipeline:
+    return (Pipeline("checkout-revenue")
+            .then(Standardize("standardize")).named("Clean orders").output("orders.clean")
+            .then(ValidOrder("valid-order")).named("Valid order").output("orders.valid")
+            .then(ApplyDiscount("net-cents")).named("Net cents").output("orders.net")
+            .then(ByRegion("by-region")).named("By region").output("orders.regional")
+            .window(5000, shards=8).named("Revenue").output("revenue.5s"))

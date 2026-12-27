@@ -6,6 +6,7 @@ priv struct Node {
     key: str
     name: str
     runtime: str
+    stream: str = ""
     description: str
     active: u64 = 1
     limit: u64 = 1
@@ -39,6 +40,14 @@ priv fn operators(job: Job, sample: Snapshot) -> Vec<Node> {
     nodes.push(Node { role: "window", symbol: "window", key: "@window", name: "Window", runtime: "$width · Blood",
         description: "Tumbling sum & count · $width · ${job.shards} shards", active: job.workers.len(), limit: job.workers.len() })
     nodes.push(destination(job, clustered))
+    for label in job.labels {
+        for i in 0..nodes.len() {
+            if nodes[i].key == label.operator {
+                if !label.name.is_empty() { nodes[i].name = label.name.clone() }
+                nodes[i].stream = label.stream.clone()
+            }
+        }
+    }
     if sample.cluster is .Some(c) {
         for j in c.jobs {
             if j.job != job.job || j.revision != job.revision { continue }
@@ -75,10 +84,11 @@ priv fn node_button(n: Node, i: u64, selected: bool) -> str {
     """
 }
 
-priv fn edge(i: u64, label: str, selected: bool) -> str {
+priv fn edge(i: u64, label: str, stream: str, selected: bool) -> str {
+    let tag = if stream.is_empty() { "" } else { "<span class=\"streamName\">${esc(stream)}</span>" }
     """
     <button class="edge" data-action="edge" data-preview="line-$i" value="$i" aria-label="Inspect ${esc(label)}" aria-pressed="$selected" aria-haspopup="dialog">
-      <svg aria-hidden="true" viewBox="0 0 35 14" preserveAspectRatio="none"><path vector-effect="non-scaling-stroke" d="M0 7H33l-6 -4m6 4-6 4"/></svg>
+      <svg aria-hidden="true" viewBox="0 0 35 14" preserveAspectRatio="none"><path vector-effect="non-scaling-stroke" d="M0 7H33l-6 -4m6 4-6 4"/></svg>$tag
     </button>
     """
 }
@@ -97,7 +107,7 @@ priv fn topology(s: Sample, req: Request) -> str {
         graph.push(node_button(n, i, !link && selected == i))
         tips.push(hover_card(req, s, nodes, i, false))
         if i + 1 < nodes.len() {
-            graph.push(edge(i, route_name(nodes, i), link && selected == i))
+            graph.push(edge(i, route_name(nodes, i), n.stream, link && selected == i))
             tips.push(hover_card(req, s, nodes, i, true))
         }
     }

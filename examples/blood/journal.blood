@@ -1,0 +1,12 @@
+namespace grid_usage
+
+// Returning from this layer allows the SDK to acknowledge the delivery.
+priv layer Journal: millrace_sdk.SinkOperator needs { std.sys.Fs } {
+    fn write(config: str, delivery_id: str, receipt: str) fails { millrace_sdk.Fault } {
+        let bytes = std.bytes.of_str("$delivery_id\t$receipt\n")
+        let fd = std.sys.Fs.open(config, .Append) ?? fail millrace_sdk.Fault { message: "cannot open journal" }
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes.view_of()) ?? fail millrace_sdk.Fault { message: "journal write failed" }
+        std.sys.Fs.sync(fd, .Stable) ?? fail millrace_sdk.Fault { message: "journal sync failed" }
+    }
+}

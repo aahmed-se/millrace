@@ -6,21 +6,21 @@ This review covers the current process-per-call Oxia client, shared checkpoint f
 
 The previous reducer and SDK servers accepted one connection and read it to completion before accepting another. One idle peer could consume the three-second RPC deadline.
 
-The [Blood reducer](../../engine/transport.blood), [Python host](../../sdk/python/millrace.py) and [Java host](../../sdk/java/io/millrace/Operator.java) now use four concurrent socket readers per endpoint. The reducer operates on independent partitions. Each SDK serializes calls into the operator or sink, preserving the existing callback contract. This bounds the number of frames in progress. Four stalled readers can still delay service. The listeners belong on trusted networks.
+The [Blood reducer](../../engine/transport.blood), [native pipeline host](../../sdk/blood/host.blood), [Python host](../../sdk/python/millrace.py) and [Java host](../../sdk/java/io/millrace/Operator.java) now use four concurrent socket readers per endpoint. The reducer operates on independent partitions. Each SDK serializes calls into the operator or sink, preserving the existing callback contract. This bounds the number of frames in progress. Four stalled readers can still delay service. The listeners belong on trusted networks.
 
-[The regression test](../../tests/connections.py) holds two unfinished connections open at each endpoint while a valid batch uses a single Blood reducer, two transforms and an acknowledged journal. It checks that both language variants finish before a single three-second timeout and verifies the persisted receipt.
+[The regression test](../../tests/connections.py) holds two unfinished connections open at each endpoint while a valid batch uses a single Blood reducer, two transforms and an acknowledged journal. It checks that all three language variants finish before a single three-second timeout and verifies the persisted receipt.
 
 ## Cluster overhead
 
 An uncontended acknowledged batch publishes three immutable checkpoints. Each [publication](../../engine/coordination.blood) reads the board and conditionally updates it. [Delivery](../../engine/delivery.blood) also checks ownership before sending the receipt. That makes **seven client launches inside the timer** and an additional assignment read at the beginning of a slot tick. Heartbeats, retries and conflicts can add calls.
 
-In the measured run, metadata and snapshot writes consumed 84.5% of the timed interval. Transform replicas only divide the transform work. The existing autoscaler sees job backlog and may add replicas when storage or coordination is slow. Check phase timings before increasing parallelism.
+In the measured run, metadata and snapshot writes consumed 84.9% of the timed interval. Transform replicas only divide the transform work. The existing autoscaler sees job backlog and may add replicas when storage or coordination is slow. Check phase timings before increasing parallelism.
 
 The next experiment is to keep an Oxia channel open across calls. Compare the result against `make bench-cluster` and rerun stale-owner, lost-ACK and conflicting-write tests. Preserve the ownership check before delivery and the version check on every publication. A shared channel also needs explicit reconnect and shard reassignment behavior.
 
 ## Control record capacity
 
-A cluster has both a 64-job count limit and a 49,152-byte serialized control record limit. The first limit reached wins. The record includes membership, job descriptors, endpoints, assignment fields, scaling state and head pointers. The measured 1,569-byte checkout assignment would fit roughly 31 times with that small membership and no growth margin. Longer descriptors can exhaust space much sooner. A 1.7 KiB job leaves room for roughly 28 entries before other fields and growth.
+A cluster has both a 64-job count limit and a 49,152-byte serialized control record limit. The first limit reached wins. The record includes membership, job descriptors, endpoints, assignment fields, scaling state and head pointers. The measured checkout assignment grew from 1,569 bytes in the earlier run to 1,925 bytes with five named outputs. With that small membership, about 25 such assignments fit before allowing for growth. Operator names and stream labels share this budget with replica addresses. Longer descriptors can exhaust space much sooner.
 
 Use `millrace cluster GROUP` to compare `board_bytes` with `board_limit`. The dashboard flags usage at 80%. Leave room for longer owner IDs, checkpoint names, counters and membership changes. A full record can prevent a heartbeat or publication. Use separate groups for independent deployments. Moving immutable descriptors out of the board is a future option, provided the referenced revision is validated before executing work.
 

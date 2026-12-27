@@ -6,15 +6,13 @@ import socket
 import struct
 import threading
 import subprocess as sp
-import sys
 import tempfile
 
-from integration import ROOT, HOST, ENV, batch, cluster, port, rows, service, stop
+from integration import launcher, ROOT, HOST, ENV, batch, cluster, port, rows, service, stop
 
 
 def journal(language, num, file):
-    cmd = ([sys.executable, "examples/python/journal.py"] if language == "python"
-           else ["java", "-cp", ".build/java", "Journal"])
+    cmd = launcher(language, "journal")
     return service([*cmd, HOST, str(num), str(file)], num)
 
 
@@ -137,3 +135,4 @@ if __name__ == "__main__":
     wrong_ack()
     verify("python")
     verify("java")
+    verify("blood")

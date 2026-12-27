@@ -1,4 +1,4 @@
-"""Two live applications on private loopback ports. Used by the dashboard and tests."""
+"""Live applications on private loopback ports. Used by the dashboard and tests."""
 import contextlib
 import json
 import math
@@ -11,6 +11,8 @@ import subprocess as sp
 import sys
 import threading
 import time
+
+from launchers import PIPELINES, launcher
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / ".build/millrace"
@@ -44,7 +46,7 @@ def endpoint(stack, command):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     address = f"127.0.0.1:{port}"
-    child = stack.enter_context(process(command(address, str(port)), stderr=sp.DEVNULL))
+    child = stack.enter_context(process(command(address, str(port)), stdout=sp.DEVNULL, stderr=sp.DEVNULL))
     for _ in range(200):
         if child.poll() is not None:
             raise RuntimeError(f"failed to start {address}")
@@ -57,13 +59,8 @@ def endpoint(stack, command):
 
 
 def descriptor(stack, root, workers, language, attached=False, replicas=1):
-    java = ["java", "-cp", ".build/java"]
-    if language == "python":
-        consumer = [sys.executable, "examples/python/journal.py"]
-        stages = [sys.executable, "examples/python/checkout.py"]
-    else:
-        consumer = [*java, "Journal"]
-        stages = [*java, "SensorAlerts"]
+    consumer = launcher(language, "journal")
+    stages = launcher(language, PIPELINES[language])
     journal = root / (language + ".log")
     sink = (f"--journal={journal}" if attached else
             endpoint(stack, lambda _, port: [*consumer, "127.0.0.1", port, journal]))
@@ -119,9 +116,12 @@ def feed(child, index, stop):
                 if index == 0:
                     key = f"{rng.choice(['East','West','South','North','Central','Pacific'])}/s{i%28}/{rng.choice([0,5,10,15,110])}"
                     value = rng.randrange(240, 120000)
-                else:
+                elif index == 1:
                     key = f"site-{i%16}/probe-{i%67}"
                     value = rng.randrange(1100, 2400)
+                else:
+                    key = f"zone-{i%6}/meter-{i%59}"
+                    value = rng.randrange(-20, 400)
                 ts = t - (22000 if rng.random() < .002 else rng.randrange(450))
                 rows.append(dict(key=key, value=value, ts=ts))
             submit(child, seq, t, rows)
@@ -136,7 +136,7 @@ def feed(child, index, stop):
 def applications(root, automatic=True):
     with contextlib.ExitStack() as stack:
         workers = [endpoint(stack, lambda addr, _: [BIN, "worker", addr]) for _ in range(2)]
-        children = [pipeline(stack, Path(root), workers, lang, preview=automatic) for lang in ("python", "java")]
+        children = [pipeline(stack, Path(root), workers, lang, preview=automatic) for lang in PIPELINES]
         stop = threading.Event()
         threads = []
         try:

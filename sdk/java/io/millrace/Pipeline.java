@@ -4,6 +4,7 @@ import io.millrace.Operator.Event;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.function.Function;
@@ -18,6 +19,46 @@ public final class Pipeline {
     private long width = 1000;
     private int shards = 4;
     private SinkOperator target;
+    private String current = "@input";
+    private final LinkedHashMap<String, Label> labels = new LinkedHashMap<>();
+
+    private static final class Label {
+        String name = "", stream = "";
+    }
+
+    private static String label(String value) {
+        if (value == null || value.isBlank() || value.getBytes(StandardCharsets.UTF_8).length > 64
+                || value.chars().anyMatch(c -> c < 32 || c == 127))
+            throw new IllegalArgumentException("labels require 1–64 UTF-8 bytes without control characters");
+        return value;
+    }
+
+    public Pipeline named(String name) {
+        String value = label(name);
+        labels.computeIfAbsent(current, k -> new Label()).name = value;
+        return this;
+    }
+
+    public Pipeline output(String stream) {
+        if (target != null) throw new IllegalStateException("sink has no output stream");
+        String value = label(stream);
+        for (var item : labels.entrySet())
+            if (!item.getKey().equals(current) && item.getValue().stream.equals(value))
+                throw new IllegalArgumentException("duplicate output stream");
+        labels.computeIfAbsent(current, k -> new Label()).stream = value;
+        return this;
+    }
+
+    private static String escape(String value) {
+        return value.replace("\\", "\\\\").replace("\"", "\\\"");
+    }
+
+    private String labelsJson() {
+        return labels.entrySet().stream().map(entry ->
+            "{\"operator\":\"" + entry.getKey() + "\",\"name\":\"" + escape(entry.getValue().name)
+            + "\",\"stream\":\"" + escape(entry.getValue().stream) + "\"}"
+        ).collect(Collectors.joining(","));
+    }
 
     static String id(String name) {
         if (!name.matches("[A-Za-z0-9_-]{1,64}")) throw new IllegalArgumentException("invalid name");
@@ -37,6 +78,7 @@ public final class Pipeline {
                 throw new IllegalArgumentException("duplicate stage " + op.name());
         }
         stages.putAll(pending);
+        if (operators.length > 0) current = operators[operators.length - 1].name();
         return this;
     }
 
@@ -60,6 +102,7 @@ public final class Pipeline {
 
     public Pipeline window(long milliseconds, int count) {
         if (target != null) throw new IllegalStateException("sink must be terminal");
+        current = "@window";
         width = milliseconds;
         shards = count;
         return this;
@@ -74,6 +117,7 @@ public final class Pipeline {
     public Pipeline to(SinkOperator sink) {
         if (target != null || stages.containsKey(sink.name()))
             throw new IllegalArgumentException("duplicate sink or operator name");
+        current = "@sink";
         target = sink;
         return this;
     }
@@ -108,8 +152,8 @@ public final class Pipeline {
             nodes.add(bind(op.name(), op.kind().label, data -> Operator.apply(data, op.name(), op)));
         }
         System.out.printf("""
-            {"job":"%s","revision":"%s","window_ms":%d,"shards":%d,"metadata":"local","stages":[%s],"workers":[%s],"sink":%s}
-            """, job, revision, width, shards, String.join(",", nodes), addresses, sink);
+            {"job":"%s","revision":"%s","window_ms":%d,"shards":%d,"metadata":"local","stages":[%s],"workers":[%s],"sink":%s,"labels":[%s]}
+            """, job, revision, width, shards, String.join(",", nodes), addresses, sink, labelsJson());
         System.out.flush();
         try { new java.util.concurrent.CountDownLatch(1).await(); }
         catch (InterruptedException stop) { Thread.currentThread().interrupt(); }

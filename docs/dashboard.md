@@ -1,15 +1,16 @@
 # Monitor live jobs
 
-Run `make dashboard` and open [the local monitor](http://127.0.0.1:7431/). This starts two example coordinators, two shared Blood workers, Python and Java transform hosts and two journal sinks. Both jobs process continuously generated **synthetic** events and wait for real durable sink acknowledgements. The demo uses temporary directories. Stop it with Ctrl+C to clean up the jobs, listeners and example state. Use `PORT=7432` to change the listener.
+Run `make dashboard` and open [the local monitor](http://127.0.0.1:7431/). This starts three example coordinators, two shared Blood workers, Blood, Python and Java transform hosts and three journal sinks. All three jobs process continuously generated **synthetic** events and wait for real durable sink acknowledgements. The demo uses temporary directories. Stop it with Ctrl+C to clean up the jobs, listeners and example state. Use `PORT=7432` to change the listener.
 
 | Example | Transformation | Window output |
 | --- | --- | --- |
+| [Grid usage](../examples/blood/grid.blood) · Blood | Validate meters, convert pulses to watt-hours and group by zone | 5-second count and sum in Wh |
 | [Checkout revenue](../examples/python/checkout.py) · Python | Normalize region/store/discount, validate order, calculate discounted cents and group by region | 5-second count and net revenue in cents |
 | [Thermal alerts](../examples/java/SensorAlerts.java) · Java | Validate probes, convert tenths of °F to tenths of °C, keep readings above 80°C, compute excess and group by site | 10-second count and sum of excess in tenths of °C |
 
 ## Inspect a pipeline
 
-The topology shows the logical path from input through transforms and a single window operator to delivery. Each × count is the selected parallelism. Hover over an operator or a connection for a sample, or select it to keep the inspector open as records arrive. Operators show input and output, timings, per-instance requests and source when available. Connections show the upstream output and links to both operators. Window previews retain the most recent observed emission with its batch number. Use Escape to close. Pause freezes only the display. The Cluster view keeps track of the physical nodes.
+The topology shows the logical path from input through transforms and a single window operator to delivery. Each × count is the selected parallelism. [Operator and stream names](operators.md#names-and-identity) appear on nodes and connections. Select **Watt hours** in Grid usage to compare `meters.valid` with `usage.wh`. The inspector retains the stable ID for source lookup and scaling. Hover over an operator or a connection for a sample, or select it to keep the inspector open as records arrive. Operators show input and output, timings, per-instance requests and source when available. Connections show the upstream output and links to both operators. Window previews retain the most recent observed emission with its batch number. Use Escape to close. Pause freezes only the display. The Cluster view keeps track of the physical nodes.
 
 In `make cluster-dashboard`, use **−** or **+** on a transform or Window to set its instance count. **Auto** hands it back to the backlog controller. The ordered input and acknowledged sink remain serial. The selected count can exceed the actual requests in a small batch. Retries can also redirect a request to a different endpoint. Inspect **Last batch requests** for the actual transform traffic.
 

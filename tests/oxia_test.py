@@ -34,6 +34,7 @@ def main():
         with service(cmd, n):
             verify("python", env, "oxia")
             verify("java", env, "oxia")
+            verify("blood", env, "oxia")
             spec = json.loads((ROOT / "examples/jobs/local.json").read_text())
             spec["metadata"] = "oxia"
             job = Job(tmp, spec, env)

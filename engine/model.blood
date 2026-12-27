@@ -22,7 +22,11 @@ pub struct Window { key: str, start: u64, end: u64, count: u64, sum: i64 }
 priv struct Stage { name: str, replicas: Vec<str>, runtime: str = "External", kind: str = "transform", instances: u64 = 0 }
 
 @derive(std.Json)
+priv struct Label { operator: str, name: str = "", stream: str = "" }
+
+@derive(std.Json)
 priv struct Job {
+    labels: Vec<Label> = []
     job: str
     revision: str
     window_ms: u64
@@ -99,6 +103,30 @@ priv fn pipeline_language(j: Job) -> str {
     "Blood"
 }
 
+priv fn valid_label(s: str) -> bool {
+    if s.len() > 64 || (!s.is_empty() && s.trim().is_empty()) { return false }
+    for c in s.chars() { if c < 32 || c == 127 { return false } }
+    true
+}
+
+priv fn check_labels(labels: Vec<Label>, names: Vec<str>, has_sink: bool) fails { Fault } {
+    let seen: Vec<str> = []
+    let streams: Vec<str> = []
+    for item in labels {
+        let id = item.operator
+        if id != "@input" && id != "@window" && !(id == "@sink" && has_sink) && !names.contains(id) {
+            fail bad("label refers to an unknown operator")
+        }
+        if seen.contains(id) || !valid_label(item.name) || !valid_label(item.stream) ||
+            (item.name.is_empty() && item.stream.is_empty()) { fail bad("invalid or duplicate operator label") }
+        seen.push(id.clone())
+        if !item.stream.is_empty() {
+            if id == "@sink" || streams.contains(item.stream) { fail bad("invalid or duplicate output stream") }
+            streams.push(item.stream.clone())
+        }
+    }
+}
+
 priv fn plan_for(j: Job) -> Plan fails { Fault } {
     if !identifier(j.job) || !identifier(j.revision) || j.shards == 0 || j.shards > 64 ||
        j.window_ms == 0 || j.window_ms > 31_536_000_000 || j.stages.len() > 16 {
@@ -107,8 +135,8 @@ priv fn plan_for(j: Job) -> Plan fails { Fault } {
     if j.metadata != "local" && j.metadata != "oxia" { fail bad("metadata must be local or oxia") }
     validate_pool(j.workers, true)?
     let language = pipeline_language(j)
-    if (!j.stages.is_empty() || j.sink.is_some()) && language != "Python" && language != "Java" {
-        fail bad("declare runtime Python or Java on every external operator")
+    if (!j.stages.is_empty() || j.sink.is_some()) && language != "Python" && language != "Java" && language != "Blood" {
+        fail bad("declare runtime Blood, Python or Java on every external operator")
     }
     let names: Vec<str> = []
     for stage in j.stages {
@@ -130,6 +158,7 @@ priv fn plan_for(j: Job) -> Plan fails { Fault } {
         validate_pool(target.replicas, false)?
         sink = target.name.clone()
     }
+    check_labels(j.labels, names, j.sink.is_some())?
     Plan { format: 1, sink,  job: j.job.clone(), revision: j.revision.clone(), window_ms: j.window_ms, shards: j.shards, stages: names }
 }
 

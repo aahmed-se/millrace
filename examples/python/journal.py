@@ -1,7 +1,6 @@
 """An append-only sink. Downstream readers may deduplicate by the first field."""
 import json
 import os
-import sys
 from millrace import SinkOperator
 
 
@@ -16,7 +15,3 @@ class Journal(SinkOperator):
             output.write(record)
             output.flush()
             os.fsync(output.fileno())
-
-
-if __name__ == "__main__":
-    Journal(sys.argv[3]).serve(sys.argv[1], int(sys.argv[2]))

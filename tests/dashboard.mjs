@@ -99,3 +99,20 @@ assert.match(render({...open,action:"edge",value:"2"},live).markup,/Latest close
 assert.doesNotMatch(render({...open,action:"",state:transform.state},body).markup,/data-scale=/);
 assert.doesNotMatch(render(open,JSON.stringify({...sample,cluster,controls:true,time:time+8000})).markup,/data-scale=/);
 console.log("PASS logical topology, bounded scaling controls, connection previews and escaped live records");
+
+sample.jobs[0].job.labels = [
+  {operator:"drop",name:"Filter <events>",stream:"valid.orders"},
+  {operator:"@window",name:"Totals",stream:"net.1s"}
+];
+const named = JSON.stringify({...sample,cluster,controls:true});
+const details = render(open,named);
+assert.match(details.markup,/Filter &lt;events&gt;/);
+assert.doesNotMatch(details.markup,/<events>/);
+assert.match(details.markup,/data-scale="drop"/);
+assert.match(details.markup,/class="streamName">valid.orders/);
+assert.match(details.markup,/Output · valid.orders/);
+assert.match(details.markup,/Example.java/);
+assert.match(render({...open,action:"edge"},named).markup,/valid.orders · Filter &lt;events&gt; → Totals/);
+assert.match(render({...open,value:"2"},named).markup,/Input · valid.orders/);
+assert.match(render({...open,value:"3"},named).markup,/Received windows · net.1s/);
+console.log("PASS stream names and display labels preserve operator IDs, scaling and source lookup");

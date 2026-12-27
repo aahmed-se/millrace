@@ -194,6 +194,8 @@ class Pipeline:
     """Compile a local operator pool into a job descriptor for the Blood coordinator."""
     def __init__(self, name: str, revision: str = "v1"):
         self.name, self.revision = _id(name), _id(revision)
+        self.current = "@input"
+        self.labels: dict[str, dict[str, str]] = {}
         self.steps: dict[str, Operator] = {}
         self.width, self.shards = 1000, 4
         self.target: SinkOperator | None = None
@@ -210,6 +212,8 @@ class Pipeline:
                 raise ValueError(f"duplicate stage {op.name}")
             pending[op.name] = op
         self.steps.update(pending)
+        if pending:
+            self.current = next(reversed(pending))
         return self
 
     def map(self, name: str, fn: Callable[[Event], Event | None]):
@@ -224,6 +228,7 @@ class Pipeline:
     def window(self, milliseconds: int, shards: int):
         if self.target is not None:
             raise ValueError("sink must be terminal")
+        self.current = "@window"
         self.width, self.shards = milliseconds, shards
         return self
 
@@ -232,8 +237,29 @@ class Pipeline:
             raise TypeError("expected a sink operator")
         if self.target is not None or sink.name in self.steps:
             raise ValueError("duplicate sink or operator name")
+        self.current = "@sink"
         self.target = sink
         return self
+
+    def _label(self, field: str, value: str) -> Pipeline:
+        if (not isinstance(value, str) or not value.strip() or len(value.encode()) > 64
+                or any(ord(c) < 32 or ord(c) == 127 for c in value)):
+            raise ValueError("labels require 1–64 UTF-8 bytes without control characters")
+        if field == "stream":
+            if self.current == "@sink":
+                raise ValueError("sink has no output stream")
+            if any(k != self.current and v.get("stream") == value for k, v in self.labels.items()):
+                raise ValueError("duplicate output stream")
+        self.labels.setdefault(self.current, {"operator": self.current})[field] = value
+        return self
+
+    def named(self, name: str) -> Pipeline:
+        """Set a display name without changing the routing or checkpoint ID."""
+        return self._label("name", name)
+
+    def output(self, stream: str) -> Pipeline:
+        """Name the single stream leaving the most recently added operator."""
+        return self._label("stream", stream)
 
     @staticmethod
     def _bind(name, kind, handle):
@@ -255,5 +281,5 @@ class Pipeline:
             stages.append(self._bind(name, operator.kind, handle))
         print(json.dumps(dict(job=self.name, revision=self.revision, window_ms=self.width,
                               shards=self.shards, metadata="local", stages=stages,
-                              workers=workers, sink=sink)), flush=True)
+                              workers=workers, sink=sink, labels=list(self.labels.values()))), flush=True)
         threading.Event().wait()

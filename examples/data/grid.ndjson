@@ -1,0 +1,1 @@
+{"offset":1,"watermark":5000,"events":[{"key":" EAST/m1 ","ts":150,"value":18},{"key":"east/m2","ts":200,"value":7},{"key":"west/m3","ts":500,"value":-2},{"key":"missing-meter","ts":850,"value":10}]}

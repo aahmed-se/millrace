@@ -1,0 +1,5 @@
+Package {
+    name: "millrace_sdk"
+    version: "0.1.0"
+    caps: [.Fs, .Net, .Scheduler, .Stdio, .Clock]
+}

@@ -27,18 +27,18 @@ Build the [Oxia server and client](build.md#optional-oxia-adapter), then run the
 make bench-cluster
 ```
 
-[The cluster harness](../tests/cluster_bench.py) starts one agent, a four-shard Oxia server, the checkout pipeline and a journal. Each stage has three registered endpoints and one active replica. The client submits one batch at a time. After five warmups it measures 30 batches of 256 orders across four regions. This workload and timer differ from the local benchmark.
+[The cluster harness](../tests/cluster_bench.py) starts one agent, a four-shard Oxia server, the checkout pipeline with five named outputs and a journal. Each stage has three registered endpoints and one active replica. The client submits one batch at a time. After five warmups it measures 30 batches of 256 orders across four regions. This workload and timer differ from the local benchmark.
 
 | Phase | Median per batch | Share of measured time |
 | --- | ---: | ---: |
-| Oxia checkpoint publication and ownership check | 39.72 ms | 51.4% |
-| Immutable snapshot writes | 25.18 ms | 33.1% |
-| Python transforms, including RPCs | 2.92 ms | 3.8% |
-| Window stage | 0.38 ms | 0.5% |
-| Sink delivery, excluding ownership check | 0.47 ms | 0.6% |
-| Remaining work, including serialization and output file | 8.35 ms | 10.6% |
-| **Entire timed interval** | **76.59 ms** | **100%** |
+| Oxia checkpoint publication and ownership check | 48.40 ms | 56.7% |
+| Immutable snapshot writes | 25.23 ms | 28.2% |
+| Python transforms, including RPCs | 4.67 ms | 5.0% |
+| Window stage | 0.49 ms | 0.6% |
+| Sink delivery, excluding ownership check | 0.49 ms | 0.6% |
+| Remaining work, including serialization and output file | 8.06 ms | 9.0% |
+| **Entire timed interval** | **87.47 ms** | **100%** |
 
 Shares use total time across the run. Individual medians need not add up to the median total. The coordinator timer starts after reading the assignment and restoring the checkpoint. It ends after persisting the output receipt. Enqueue, initial scheduling, idle polling and monitor file writes are outside this interval.
 
-The measured job occupied 1,569 bytes in a 1,713-byte control record. Thirty-five acknowledged batches left 105 snapshot files. See [the design review](design/limits.md) for implications and the next experiments.
+The measured job occupied 1,925 bytes in a 2,070-byte control record. Thirty-five acknowledged batches left 105 snapshot files. See [the design review](design/limits.md) for implications and the next experiments.

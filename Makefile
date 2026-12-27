@@ -7,6 +7,7 @@ PORT ?= 7431
 STATE ?= .state
 APP := .build/millrace
 WASM := .build/dashboard.wasm
+GRID := .build/grid-usage
 JAVA_STAMP := .build/java/.compiled
 JAVA_SOURCES := $(wildcard sdk/java/io/millrace/*.java examples/java/*.java)
 export PYTHONDONTWRITEBYTECODE := 1
@@ -23,8 +24,8 @@ UI_ARGS = --port "$(PORT)" --state "$(STATE)" $(if $(SOURCES),--sources "$(SOURC
           $(if $(CLUSTER),--cluster "$(CLUSTER)") $(if $(filter 1,$(PREVIEW)),--preview) \
           $(if $(filter 1,$(CONTROLS)),--controls)
 
-.PHONY: all build help java web-build clean
-.PHONY: quickstart demo example-python example-java examples ui dashboard cluster-dashboard
+.PHONY: all build help blood-sdk java web-build clean
+.PHONY: quickstart demo example-blood example-python example-java examples ui dashboard cluster-dashboard
 .PHONY: check integration web-test docs-test test test-oxia test-cluster test-all test-latest bench
 
 all: build
@@ -33,11 +34,12 @@ help:
 	@printf '%s\n' \
 	  'make build              Build the Blood coordinator and worker' \
 	  'make quickstart         Run three local batches with temporary state' \
-	  'make examples           Run the local, distributed, Python and Java examples' \
+	  'make examples           Run the local, distributed, Blood, Python and Java examples' \
+	  'make example-blood      Run grid usage with a native Blood journal' \
 	  'make example-python     Run checkout revenue with a journal sink' \
 	  'make example-java       Run thermal alerts with a journal sink' \
-	  'make dashboard          Monitor both synthetic jobs on loopback' \
-	  'make cluster-dashboard  Start three agents, both jobs and disposable Oxia' \
+	  'make dashboard          Monitor three synthetic jobs on loopback' \
+	  'make cluster-dashboard  Start three agents, three jobs and disposable Oxia' \
 	  'make ui                 Monitor an existing STATE directory' \
 	  'make check              Check, test and lint the Blood engine' \
 	  'make test               Test the engine, SDKs, dashboard, examples and docs' \
@@ -51,6 +53,11 @@ build: $(APP)
 $(APP): $(wildcard engine/*.blood) Makefile
 	mkdir -p .build
 	cd engine && $(BLOOD) build millrace.main --opt 2 -o ../$@
+
+blood-sdk: $(GRID)
+$(GRID): workspace.blood $(wildcard sdk/blood/*.blood examples/blood/*.blood) Makefile
+	mkdir -p .build
+	$(BLOOD) build grid_usage.main --opt 2 -o $@
 
 java: $(JAVA_STAMP)
 $(JAVA_STAMP): $(JAVA_SOURCES) Makefile
@@ -75,28 +82,41 @@ quickstart: build
 demo: build
 	$(PYTHON) examples/run.py distributed
 
+# Only native executables and the shell participate in this example.
+example-blood: build blood-sdk
+	@set -eu; d=$$(mktemp -d); \
+	  $(GRID) grid --journal="$$d/journal" local > "$$d/job" & pid=$$!; \
+	  trap 'kill "$$pid" 2>/dev/null || :; wait "$$pid" 2>/dev/null || :; rm -rf "$$d"' EXIT; \
+	  n=0; until grep -q '^{' "$$d/job" 2>/dev/null; do \
+	    kill -0 "$$pid"; n=$$((n+1)); test "$$n" -lt 100; sleep .05; done; \
+	  $(APP) run "$$d/job" "$$d" < examples/data/grid.ndjson > "$$d/result"; \
+	  cat "$$d/result"; grep -q '"sum":250' "$$d/result"; \
+	  test "$$(cut -f1 "$$d/journal")" = grid-usage/v1/1; \
+	  cut -f2- "$$d/journal" | cmp - "$$d/result"; echo 'Acknowledged grid-usage/v1/1' >&2
+
 example-python: build
 	$(PYTHON) examples/run.py checkout
 
 example-java: build java
 	$(PYTHON) examples/run.py thermal
 
-examples: quickstart demo example-python example-java
+examples: quickstart demo example-blood example-python example-java
 
 ui: web-build $(if $(CLUSTER),build)
 	$(PYTHON) web/server.py $(UI_ARGS)
 
-dashboard: build java web-build
+dashboard: build blood-sdk java web-build
 	$(PYTHON) web/server.py --demo --port "$(PORT)"
 
-cluster-dashboard: build java web-build
+cluster-dashboard: build blood-sdk java web-build
 	$(OXIA_ENV) $(PYTHON) web/server.py --cluster-demo --port "$(PORT)"
 
 # Test groups
 check:
+	$(BLOOD) check && $(BLOOD) test && $(BLOOD) lint
 	cd engine && $(BLOOD) check && $(BLOOD) test && $(BLOOD) lint
 
-integration: build java web-build
+integration: build blood-sdk java web-build
 	$(PYTHON) tests/integration.py
 	$(PYTHON) tests/connections.py
 	$(PYTHON) tests/delivery.py
@@ -111,7 +131,7 @@ docs-test: build
 
 test: check integration web-test docs-test examples
 
-test-oxia: build java
+test-oxia: build blood-sdk java
 	$(OXIA_ENV) $(PYTHON) tests/oxia_test.py
 
 test-cluster: build

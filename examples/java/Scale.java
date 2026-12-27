@@ -1,9 +1,9 @@
-import io.millrace.Operator;
-import io.millrace.Operator.Event;
+import io.millrace.MapOperator;
 
-public final class Scale {
-    public static void main(String[] args) throws Exception {
-        Operator.serve("scale", e -> new Event(e.key(), e.ts(), Math.multiplyExact(e.value(), 10)),
-            args[0], Integer.parseInt(args[1]));
+public final class Scale extends MapOperator {
+    Scale() { super("scale"); }
+
+    @Override public Event map(Event event) {
+        return new Event(event.key(), event.ts(), Math.multiplyExact(event.value(), 10));
     }
 }

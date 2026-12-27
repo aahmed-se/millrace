@@ -38,7 +38,11 @@ priv struct Snapshot { controls: bool = false, time: u64, jobs: Vec<Sample>, clu
 priv struct Stage { name: str, replicas: Vec<str>, runtime: str = "External", kind: str = "transform", instances: u64 = 0 }
 
 @derive(std.Json)
+priv struct Label { operator: str, name: str = "", stream: str = "" }
+
+@derive(std.Json)
 priv struct Job {
+    labels: Vec<Label> = []
     job: str
     revision: str
     window_ms: u64

@@ -1,7 +1,9 @@
 namespace dashboard
 
 priv fn route_name(nodes: Vec<Node>, i: u64) -> str {
-    "${nodes[i].name} → ${nodes[i + 1].name}"
+    let route = "${nodes[i].name} → ${nodes[i + 1].name}"
+    if nodes[i].stream.is_empty() { return move route }
+    "${nodes[i].stream} · $route"
 }
 
 priv fn stream_stats(s: Sample, from: u64) -> str {
@@ -65,6 +67,7 @@ priv fn hover_card(req: Request, s: Sample, nodes: Vec<Node>, i: u64, link: bool
     let sub = if link {
         "${nodes[i].description} → ${nodes[i + 1].description}"
     } else { "${nodes[i].description} · ${quantity(nodes[i].active)}" }
+    if !link && !nodes[i].stream.is_empty() { sub.push(" · Output ${nodes[i].stream}") }
     let info = if link { "Connection · ${stream_stats(s, i)}" } else { op_stats(s, i) }
     let freshness = if req.state.paused { "Paused" } else if req.offline { "Offline" } else { title(s.status) }
     """
@@ -129,6 +132,7 @@ priv fn inspector(req: Request, s: Sample, nodes: Vec<Node>, i: u64, link: bool)
     let panel = if link { "Connection" } else { "Operator" }
     let heading = if link { route_name(nodes, i) } else { n.name.clone() }
     let kind = if link { "${n.description} → ${nodes[i + 1].description}" } else { n.description.clone() }
+    if !link && n.role == "stage" { kind.push(" · ID ${n.key}") }
     let glyph = if link { "arrow" } else { n.symbol.clone() }
     let stats = if link { stream_stats(s, i) } else { op_stats(s, i) }
     let prev = if i == 0 { nodes.len() - 1 } else { i - 1 }
@@ -136,9 +140,14 @@ priv fn inspector(req: Request, s: Sample, nodes: Vec<Node>, i: u64, link: bool)
     let context = if link { "" } else { controls(req, n) }
     let preview = ""
     if !link && i > 0 && i + 1 < nodes.len() {
-        preview.push("<div class=\"dataBlock\"><h3>Input · ${stream_stats(s, i - 1)}</h3>${stream_rows(s, i - 1, false)}</div>")
+        let incoming = if nodes[i - 1].stream.is_empty() { "" } else { " · ${esc(nodes[i - 1].stream)}" }
+        preview.push("<div class=\"dataBlock\"><h3>Input$incoming · ${stream_stats(s, i - 1)}</h3>${stream_rows(s, i - 1, false)}</div>")
     }
     let label = if link { "Records on this connection" } else if n.role == "sink" { "Received windows" } else { "Output" }
+    if !link && !n.stream.is_empty() { label.push(" · ${esc(n.stream)}") }
+    if !link && n.role == "sink" && !nodes[i - 1].stream.is_empty() {
+        label.push(" · ${esc(nodes[i - 1].stream)}")
+    }
     preview.push("<div class=\"dataBlock\"><h3>$label</h3>${stream_rows(s, i, false)}</div>")
     let jump = ""
     if link {

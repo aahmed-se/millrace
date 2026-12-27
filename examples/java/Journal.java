@@ -19,8 +19,4 @@ public final class Journal extends SinkOperator {
             file.force(true);
         }
     }
-
-    public static void main(String[] args) throws Exception {
-        new Journal(Path.of(args[2])).serve(args[0], Integer.parseInt(args[1]));
-    }
 }

@@ -1,0 +1,48 @@
+namespace millrace_sdk
+
+priv fn positive(event: Event) -> bool { event.value > 0 }
+
+test "labels describe the latest step without changing the routing ID" {
+    let p = Pipeline { job: "sample" }.named("Input").output("raw")
+        .then(.Filter { name: "keep", keep: positive }).named("Positive").output("clean")
+        .window(1000, 2).named("Sum").output("totals")
+    let spec = descriptor(p, Host {}, "127.0.0.1:7000", "", "")?
+    assert spec.labels[0].operator == "@input" && spec.labels[2].operator == "@window"
+    assert spec.labels[1].operator == "keep" && spec.labels[1].stream == "clean"
+    assert spec.stages[0].name == "keep" && spec.stages[0].runtime == "Blood"
+    assert transform(p.stages[0], "10\t-1\tfoo\n11\t2\t北\n")? == "OK\tkeep\n11\t2\t北\n"
+    let invalid = try transform(p.stages[0], "0\t1\tbad\trow\n")
+    assert invalid.is_err()
+}
+
+test "reject duplicate stream names, repeated operators and invalid labels" {
+    let p = Pipeline { job: "sample" }.output("events")
+        .then(.Filter { name: "keep", keep: positive }).output("events")
+    let duplicate = try descriptor(p, Host {}, "127.0.0.1:7000", "", "")
+    assert duplicate.is_err()
+    let again = p.output("passing").then(.Filter { name: "keep", keep: positive })
+    let repeated = try descriptor(again, Host {}, "127.0.0.1:7000", "", "")
+    assert repeated.is_err()
+    let blank = Pipeline { job: "sample" }.named("Readings").output("")
+    let missing = try descriptor(blank, Host {}, "127.0.0.1:7000", "", "")
+    assert missing.is_err()
+    assert !valid_label("foo\nbar") && !valid_label("  ")
+}
+
+priv layer TestSink: SinkOperator {
+    fn write(config: str, delivery_id: str, receipt: str) fails { Fault } {
+        if config != "ready" { fail bad("not durable") }
+    }
+}
+
+test "acknowledge only matching saved receipts" {
+    provide { TestSink } {
+        let p = Pipeline { job: "orders" }
+        let data = "S1\tjournal\torders/v1/1\n{\"job\":\"orders\",\"offset\":1,\"closed\":[]}"
+        assert dispatch(p, "journal", "ready", data)? == "ACK\torders/v1/1\n"
+        let failed = try dispatch(p, "journal", "offline", data)
+        assert failed.is_err()
+        let wrong = try dispatch(p, "journal", "ready", "S1\tjournal\torders/v1/2\n{\"job\":\"orders\",\"offset\":1}")
+        assert wrong.is_err()
+    }
+}

@@ -229,3 +229,14 @@ body:has(.shade){overflow:hidden}
  .readerHead,.reader footer{padding-inline:14px}
  .stepper{gap:5px}
 }
+
+/* The stream label belongs to its connection and shares the same hit target. */
+.edge{position:relative}
+.streamName{position:absolute;left:50%;top:calc(50% + 52px);transform:translateX(-50%);font:11px/1.45 ui-monospace,Menlo,monospace;color:#9bbac7;border-radius:5px;max-width:104px;padding:2px 5px;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;background:var(--base)}
+.edge:is(:hover,:focus-visible,[aria-pressed=true]) .streamName{background:#17342f;color:var(--mint)}
+#graph:has(.streamName){padding-bottom:45px}
+.tipStat,.tipSub,.tipHead strong,.dataBlock h3,#nodeInfo strong,.readerMeta h2,.routeStats strong,.reader footer button{overflow-wrap:anywhere}
+@container (max-width:890px){
+ #graph.compact:has(.streamName){padding-bottom:16px}
+ .compact .streamName{top:50%;left:calc(50% + 12px);transform:translateY(-50%);max-width:min(140px,38cqw)}
+}

@@ -4,7 +4,7 @@
 
 Follow the [Oxia build steps](build.md#optional-oxia-adapter) first. Millrace uses [oxia-blood](https://github.com/aahmed-se/oxia-blood) to read and conditionally update coordination records.
 
-Run `make cluster-dashboard` and open [Cluster](http://127.0.0.1:7431/#@cluster). This launches a temporary four-shard Oxia standalone, three Blood nodes, three Python and three Java operator hosts, two journal sinks and two synthetic sources. Periodic bursts create input lag. Watch the queue change, inspect the operator instance counts, then select a pipeline to see its topology and source. The demo uses loopback ports and temporary state. Ctrl+C stops it.
+Run `make cluster-dashboard` and open [Cluster](http://127.0.0.1:7431/#@cluster). This launches a temporary four-shard Oxia standalone, three Blood nodes, three operator hosts per language, three journal sinks and three synthetic sources. Periodic bursts create input lag. Watch the queue change, inspect the operator instance counts, then select a pipeline to see its topology and source. The demo uses loopback ports and temporary state. Ctrl+C stops it.
 
 Use `make test-cluster` for a separate, destructive failure simulation confined to disposable processes and files. Override `OXIA_BIN` and `OXIA_CLIENT` to use a different server executable or compatible adapter. The scheduler itself is in Blood. Python starts and exercises the demo processes.
 
@@ -40,7 +40,7 @@ Start a Python journal service in another terminal. The two commands below use t
 
 ```sh
 mkdir -p "$STATE"
-PYTHONPATH=sdk/python python3 examples/python/journal.py 127.0.0.1 7430 "$STATE/west.log"
+PYTHONPATH=sdk/python python3 examples/python/launcher.py journal 127.0.0.1 7430 "$STATE/west.log"
 ```
 
 Submit a pipeline, enqueue three ordered batches and start the monitor.
@@ -61,7 +61,7 @@ To see a takeover, stop the agent listed as owner in Cluster. The surviving agen
 .build/millrace resume west accounting
 ```
 
-Pause revokes the current grant. A request already sent can still complete externally. On resume, a new epoch continues from the last published checkpoint. Repeating submit with the same descriptor is safe. Use a new job identity for changed definitions. Submit replaces the standalone metadata and worker settings with Oxia and the registered node pool. All external stages and the sink must declare the same `runtime`, either `Python` or `Java`. Include reachable replica addresses. A native Blood window-only job may omit external operators.
+Pause revokes the current grant. A request already sent can still complete externally. On resume, a new epoch continues from the last published checkpoint. Repeating submit with the same descriptor is safe. Use a new job identity for changed definitions. Submit replaces the standalone metadata and worker settings with Oxia and the registered node pool. All external stages and the sink must declare the same `runtime`, one of `Blood`, `Python` or `Java`. Include reachable replica addresses. A native Blood window-only job may omit external operators.
 
 ## Coordination and recovery
 
@@ -83,7 +83,7 @@ The cluster demo enables previews and controls. For your own jobs, set `MILLRACE
 make ui STATE=/shared/millrace CLUSTER=production PREVIEW=1 CONTROLS=1
 ```
 
-Select a transform or Window in the job graph. The − and + buttons set a manual count for that operator. Auto removes the pin. Equivalent CLI examples for the checkout pipeline follow.
+Select a transform or Window in the job graph. The − and + buttons set a manual count for that operator. Auto removes the pin. Use the stable operator ID in CLI commands. For example, **Net cents** produces `orders.net` and its ID is `net-cents`.
 
 ```sh
 .build/millrace scale production checkout-revenue net-cents 2
@@ -98,6 +98,6 @@ Every stage uses its own registered `replicas` array. Each address must run the 
 
 The pressure signal is source lag in whole batches. It is the persisted tail minus the committed offset, plus one when an external acknowledgment is outstanding. The scheduler samples at most once per second across all agents. Two consecutive samples of three or more queued batches add one instance to each automatic operator that has spare capacity. Ten consecutive samples of zero or one queued batch remove one, down to one. An unavailable reducer drops out on the next placement read. Changes apply at batch boundaries.
 
-This scales concurrent requests within existing capacity. The controller uses job-wide backlog and cannot isolate the bottleneck. Extra SDK processes remain available for failover after scale-in. The controller does not start or terminate processes, provision machines, split a single hot shard or parallelize the ordered sink. Slots limit concurrent coordinators. Reducer processes are shared across jobs. Placement moves the coordinator and selects reducer addresses. Deploy and supervise the Python or Java services and their replicas separately. Their executable code is never fetched from Oxia.
+This scales concurrent requests within existing capacity. The controller uses job-wide backlog and cannot isolate the bottleneck. Extra SDK processes remain available for failover after scale-in. The controller does not start or terminate processes, provision machines, split a single hot shard or parallelize the ordered sink. Slots limit concurrent coordinators. Reducer processes are shared across jobs. Placement moves the coordinator and selects reducer addresses. Deploy and supervise the Blood, Python or Java operator hosts and their replicas separately. Their executable code is never fetched from Oxia.
 
 The current control record is limited to 48 KiB, 32 node identities, 16 slots per node and at most 64 jobs. Real descriptors can fill the byte budget much earlier. Check the dashboard or compare `board_bytes` with `board_limit` in the cluster response. See [capacity and storage](design/limits.md). Leave space for future assignments and checkpoint pointers. Every commit touches this record through the Oxia CLI, so a busy cluster can contend. There is no automated production retention policy. Budget for retained source batches, output files and checkpoint snapshots. Only the isolated demo prunes its own generated history. The tests use processes on one Mac and do not establish multi-host partition behavior, high availability of the Oxia service or shared filesystem durability.

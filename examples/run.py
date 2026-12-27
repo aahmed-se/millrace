@@ -7,6 +7,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+from launchers import launcher
 from live import BIN, ROOT, endpoint, pipeline, process, submit
 
 EXAMPLES = ROOT / "examples"
@@ -17,8 +18,8 @@ def measurements(stack, root, workers):
     spec = json.loads((EXAMPLES / "jobs/cluster.json").read_text())
     spec["workers"] = workers
     for stage in spec["stages"]:
-        script = EXAMPLES / "python" / (stage["name"] + ".py")
-        stage["replicas"] = [endpoint(stack, lambda _, port: [sys.executable, script, "127.0.0.1", port])]
+        cmd = launcher("python", stage["name"])
+        stage["replicas"] = [endpoint(stack, lambda _, port: [*cmd, "127.0.0.1", port])]
     config = root / "measurements.json"
     config.write_text(json.dumps(spec))
     return stack.enter_context(process([BIN, "run", config, root], stdin=subprocess.PIPE, stdout=subprocess.PIPE))

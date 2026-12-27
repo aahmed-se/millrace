@@ -1,0 +1,9 @@
+Package {
+    name: "grid_usage"
+    version: "0.1.0"
+    entry: "grid_usage.main"
+    deps: [
+        Dep { name: "millrace_sdk", source: .Path { path: "../../sdk/blood" },
+              caps: [.Fs, .Net, .Scheduler, .Stdio, .Clock] }
+    ]
+}

@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 
+from launchers import PIPELINES
 from live import BIN, ENV, descriptor, process
 
 
@@ -25,7 +26,7 @@ def generate(root, env, name, index, stop):
     tick = 0
     while not stop.is_set():
         # An occasional burst gives the scheduler work to redistribute.
-        burst = 44 if tick % 55 == (4 if not index else 31) else 1
+        burst = 44 if tick % 55 == (4, 23, 41)[index] else 1
         packets = []
         now = int(time.time() * 1000)
         for k in range(burst):
@@ -33,7 +34,10 @@ def generate(root, env, name, index, stop):
             watermark = now - burst + k
             rows = []
             for i in range(rng.randrange(85, 180) if index else rng.randrange(160, 340)):
-                if index:
+                if index == 2:
+                    key = f"zone-{i%6}/meter-{i%59}"
+                    value = rng.randrange(-20, 400)
+                elif index == 1:
                     key = f"rack-{i%9}/probe-{i%27}"
                     value = rng.randrange(1100, 2400)
                 else:
@@ -96,7 +100,7 @@ def demo(root):
             else:
                 raise TimeoutError(f"{node} did not register")
         jobs = []
-        for lang in ["python","java"]:
+        for lang in PIPELINES:
             path = descriptor(stack, root, ["local"], lang, replicas=3)
             sp.run([BIN,"submit","demo",root,path],env=env,check=True,timeout=15)
             jobs.append(path.stem)

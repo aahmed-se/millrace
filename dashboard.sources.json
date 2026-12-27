@@ -25,5 +25,18 @@
       "@window": ["engine/reduce.blood", "reduce"],
       "@sink": ["examples/java/Journal.java", "Journal"]
     }
+  },
+  {
+    "job": "grid-usage",
+    "revision": "v1",
+    "nodes": {
+      "@input": ["engine/main.blood", "process_line"],
+      "normalize": ["examples/blood/grid.blood", "normalize"],
+      "valid-meter": ["examples/blood/grid.blood", "valid_meter"],
+      "watt-hours": ["examples/blood/grid.blood", "watt_hours"],
+      "by-zone": ["examples/blood/grid.blood", "zone"],
+      "@window": ["engine/reduce.blood", "reduce"],
+      "@sink": ["examples/blood/journal.blood", "write"]
+    }
   }
 ]
