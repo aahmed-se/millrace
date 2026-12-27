@@ -1,0 +1,141 @@
+namespace millrace
+
+priv const MAX_FRAME: u64 = 8_388_608
+priv const MAX_EVENTS: u64 = 8192
+priv const MAX_OPEN: u64 = 32768
+priv const MAX_WATERMARK: u64 = 253433836799999
+priv const MAX_TIME: u64 = 253402300799999
+
+priv struct Fault { message: str }
+priv fn bad(move message: str) -> Fault { Fault { message } }
+
+@derive(std.Json, Eq)
+pub struct Event { key: str, ts: u64, value: i64 }
+
+@derive(std.Json, Eq)
+pub struct Batch { offset: u64, watermark: u64, events: Vec<Event> }
+
+@derive(std.Json, Eq)
+pub struct Window { key: str, start: u64, end: u64, count: u64, sum: i64 }
+
+@derive(std.Json)
+priv struct Stage { name: str, replicas: Vec<str>, runtime: str = "External", kind: str = "transform", instances: u64 = 0 }
+
+@derive(std.Json)
+priv struct Job {
+    job: str
+    revision: str
+    window_ms: u64
+    shards: u64
+    metadata: str
+    workers: Vec<str>
+    stages: Vec<Stage>
+    sink: Option<Stage> = .None
+}
+
+// Addresses can change during recovery. State semantics cannot.
+@derive(std.Json, Eq)
+priv struct Plan {
+    format: u64
+    job: str
+    revision: str
+    window_ms: u64
+    shards: u64
+    stages: Vec<str>
+    sink: str = ""
+}
+
+@derive(std.Json)
+priv struct Receipt {
+    job: str
+    offset: u64
+    watermark: u64
+    input: u64
+    filtered: u64
+    late: Vec<Event>
+    closed: Vec<Window>
+    open_count: u64
+    failovers: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Checkpoint {
+    plan: Plan
+    batch: Batch
+    open: Vec<Window>
+    receipt: Receipt
+    // Durable inbox and outbox. They are mutually exclusive.
+    pending: Option<Batch> = .None
+    unacked: bool = false
+    totals: Totals = Totals {}
+}
+
+priv fn identifier(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false }
+    for c in s.chars() {
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95) { return false }
+    }
+    true
+}
+
+priv fn validate_event(e: Event) fails { Fault } {
+    if e.key.is_empty() || e.key.len() > 128 || e.ts > MAX_TIME { fail bad("invalid event key or timestamp") }
+    for c in e.key.chars() {
+        if c < 32 || c == 127 { fail bad("control character in key") }
+    }
+}
+
+priv fn validate_pool(pool: Vec<str>, local: bool) fails { Fault } {
+    if pool.is_empty() || pool.len() > 32 { fail bad("a pool needs 1..32 endpoints") }
+    for host in pool {
+        if local && host == "local" { continue }
+        let _ = std.sys.SocketAddr.parse(host) ?? fail bad("invalid IP:port $host")
+    }
+}
+
+priv fn pipeline_language(j: Job) -> str {
+    if !j.stages.is_empty() { return j.stages[0].runtime.clone() }
+    if j.sink is .Some(target) { return target.runtime.clone() }
+    "Blood"
+}
+
+priv fn plan_for(j: Job) -> Plan fails { Fault } {
+    if !identifier(j.job) || !identifier(j.revision) || j.shards == 0 || j.shards > 64 ||
+       j.window_ms == 0 || j.window_ms > 31_536_000_000 || j.stages.len() > 16 {
+        fail bad("invalid job, revision, window, shard count or number of stages")
+    }
+    if j.metadata != "local" && j.metadata != "oxia" { fail bad("metadata must be local or oxia") }
+    validate_pool(j.workers, true)?
+    let language = pipeline_language(j)
+    if (!j.stages.is_empty() || j.sink.is_some()) && language != "Python" && language != "Java" {
+        fail bad("declare runtime Python or Java on every external operator")
+    }
+    let names: Vec<str> = []
+    for stage in j.stages {
+        if stage.runtime != language { fail bad("use one language per pipeline") }
+        if !identifier(stage.name) || names.contains(stage.name) { fail bad("invalid or repeated stage name") }
+        validate_pool(stage.replicas, false)?
+        if stage.instances > stage.replicas.len() { fail bad("more instances than registered replicas") }
+        let seen: Vec<str> = []
+        for addr in stage.replicas {
+            if seen.contains(addr) { fail bad("duplicate replica endpoint") }
+            seen.push(addr.clone())
+        }
+        names.push(stage.name.clone())
+    }
+    let sink = ""
+    if j.sink is .Some(target) {
+        if target.runtime != language { fail bad("sink must use the pipeline language") }
+        if !identifier(target.name) { fail bad("invalid sink name") }
+        validate_pool(target.replicas, false)?
+        sink = target.name.clone()
+    }
+    Plan { format: 1, sink,  job: j.job.clone(), revision: j.revision.clone(), window_ms: j.window_ms, shards: j.shards, stages: names }
+}
+
+priv fn check_batch(b: Batch, last: u64, before: u64) fails { Fault } {
+    if b.offset == 0 || b.offset >= std.i64.MAX.to_u64() || b.offset != last + 1 { fail bad("expected offset ${last + 1}, got ${b.offset}") }
+    if b.watermark < before || b.watermark > MAX_WATERMARK { fail bad("invalid or regressing watermark") }
+    if b.events.len() > MAX_EVENTS { fail bad("batch exceeds 8192 events") }
+    for e in b.events { validate_event(e)? }
+}

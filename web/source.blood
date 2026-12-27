@@ -1,0 +1,78 @@
+namespace dashboard
+
+@derive(std.Json)
+priv struct Source {
+    job: str
+    revision: str
+    node: str
+    file: str
+    symbol: str
+    language: str
+    first: u64
+    code: str
+}
+
+priv fn word(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+}
+
+priv fn token(text: str) -> str {
+    let keywords = " class extends final static public private protected abstract return if else for while in try catch with from import def self super this new let mut move priv fn pub true false bool void long boolean int as is match fail needs fails continue break and or not None null "
+    let first = text.byte(0)
+    let kind = if keywords.contains(" $text ") { "kw" }
+        else if first >= 48 && first <= 57 { "num" }
+        else if first >= 65 && first <= 90 { "type" } else { "" }
+    if kind.is_empty() { return esc(text) }
+    "<span class=\"$kind\">${esc(text)}</span>"
+}
+
+// Highlight individual tokens only. Scan whole UTF-8 spans between ASCII delimiters.
+priv fn highlight(line: str, python: bool) -> str {
+    let out = ""
+    let i = 0u64
+    while i < line.len() {
+        let first = i
+        let c = line.byte(i)
+        i = i + 1
+        if (python && c == 35) || (!python && c == 47 && i < line.len() && line.byte(i) == 47) {
+            out.push("<span class=\"comment\">${esc(line[first..line.len()].clone())}</span>")
+            break
+        } else if c == 34 || c == 39 {
+            while i < line.len() {
+                let b = line.byte(i)
+                i = i + 1
+                if b == c { break }
+                if b == 92 && i < line.len() { i = i + 1 }
+            }
+            out.push("<span class=\"string\">${esc(line[first..i].clone())}</span>")
+        } else if word(c) {
+            while i < line.len() && word(line.byte(i)) { i = i + 1 }
+            out.push(token(line[first..i].clone()))
+        } else {
+            while i < line.len() && !line.is_char_boundary(i) { i = i + 1 }
+            out.push(esc(line[first..i].clone()))
+        }
+    }
+    out
+}
+
+priv fn listing(src: Source) -> str {
+    let lines = src.code.lines()
+    let body = ""
+    for i in 0..lines.len() {
+        let line = highlight(lines[i], src.language == "Python")
+        body.push("<span class=\"line\" data-line=\"${src.first + i}\">$line</span>")
+    }
+    """
+    <div class="file"><span>${esc(src.file)} · ${src.first}–${src.first + lines.len() - 1}</span><b>${esc(src.language)}</b></div>
+    <pre tabindex="0" aria-label="Source for ${esc(src.symbol)}"><code>$body</code></pre>
+    """
+}
+
+priv fn operator_source(req: Request, job: Job, n: Node) -> str {
+    for src in req.sources {
+        let matches = src.node == n.key || (n.key == "@window" && src.node == "@worker")
+        if src.job == job.job && src.revision == job.revision && matches { return listing(src) }
+    }
+    "<p class=\"missing\">Source unavailable for this job revision.</p>"
+}

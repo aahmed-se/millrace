@@ -1,0 +1,89 @@
+namespace millrace
+
+// Telemetry never drives recovery. Event samples require a separate explicit opt-in.
+@derive(std.Json, Copy)
+priv struct Totals {
+    input: u64 = 0
+    filtered: u64 = 0
+    late: u64 = 0
+    closed: u64 = 0
+    failovers: u64 = 0
+}
+
+@derive(std.Json)
+priv struct InstanceStat { address: str, input: u64, output: u64, elapsed_us: u64 }
+
+@derive(std.Json)
+priv struct StageStat {
+    input: u64
+    output: u64
+    elapsed_us: u64
+    rows: Vec<Event> = []
+    instances: Vec<InstanceStat> = []
+}
+
+// A cluster slot starts a new Store per batch. Exclude the initial assignment
+// read and restore, which are outside the coordinator's elapsed time interval.
+@derive(std.Json, Copy)
+priv struct ClusterTiming {
+    snapshot_us: u64 = 0
+    metadata_us: u64 = 0
+    sink_us: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Sample {
+    timing: ClusterTiming = ClusterTiming {}
+    trace: Vec<StageStat> = []
+    preview: bool = false
+    inputs: Vec<Event> = []
+    windows: Vec<Window> = []
+    last_input: u64 = 0
+    last_closed: u64 = 0
+    last_late: u64 = 0
+    window_us: u64 = 0
+    job: Job
+    status: str
+    updated_ms: i64
+    elapsed_us: u64
+    offset: u64
+    watermark: u64
+    open_count: u64
+    totals: Totals
+    pending: bool
+    unacked: bool
+}
+
+priv fn preview_rows(events: Vec<Event>, enabled: bool) -> Vec<Event> {
+    let rows: Vec<Event> = []
+    if enabled {
+        for e in events {
+            rows.push(e.clone())
+            if rows.len() == 3 { break }
+        }
+    }
+    rows
+}
+
+priv fn report(j: Job, s: Store, cp: Checkpoint, status: str, elapsed: u64)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    if !s.monitor { return }
+    let trace: Vec<StageStat> = if status == "running" || status == "finished" { s.trace.clone() } else { [] }
+    let windows: Vec<Window> = []
+    if s.preview {
+        for w in cp.receipt.closed {
+            windows.push(w.clone())
+            if windows.len() == 3 { break }
+        }
+    }
+    let sample = Sample { timing: s.timing, trace, windows, preview: s.preview, inputs: preview_rows(cp.batch.events, s.preview),
+        last_input: cp.batch.events.len(), last_closed: cp.receipt.closed.len(), last_late: cp.receipt.late.len(),
+        window_us: s.window_us, job: j.clone(), status: status.clone(), elapsed_us: elapsed / 1000,
+        updated_ms: std.sys.Clock.wall().ns / 1000000, offset: cp.batch.offset,
+        watermark: cp.batch.watermark, open_count: cp.open.len(), totals: cp.totals,
+        pending: cp.pending.is_some(), unacked: cp.unacked }
+    let bytes = std.json.encode(sample)
+    let file = if s.grant is .Some(g) { "monitor-${g.epoch}.json" } else { "monitor.json" }
+    std.sys.Fs.write_atomic("${s.dir}/$file", bytes) ?? std.sys.Stdio.eprintln("monitor sample unavailable")
+}

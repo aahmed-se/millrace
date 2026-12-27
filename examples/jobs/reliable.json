@@ -1,0 +1,6 @@
+{
+  "job": "accounting", "revision": "v1",
+  "metadata": "local", "window_ms": 1000, "shards": 4,
+  "workers": ["local"], "stages": [],
+  "sink": {"name": "journal", "runtime":"Python","replicas": ["127.0.0.1:7430"]}
+}

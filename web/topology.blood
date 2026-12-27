@@ -1,0 +1,124 @@
+namespace dashboard
+
+priv struct Node {
+    role: str
+    symbol: str
+    key: str
+    name: str
+    runtime: str
+    description: str
+    active: u64 = 1
+    limit: u64 = 1
+    pinned: bool = false
+    adjustable: bool = false
+}
+
+priv fn stage_node(stage: Stage) -> Node {
+    let kind = if stage.kind == "keyBy" { "Key by" } else { title(stage.kind) }
+    let symbol = if stage.kind == "keyBy" { "key" } else if stage.kind == "filter" { "filter" } else { "stage" }
+    let active = if stage.instances == 0 { 1u64 } else { stage.instances }
+    Node { role: "stage", symbol, key: stage.name.clone(), name: title(stage.name), runtime: stage.runtime.clone(),
+        description: "$kind · ${stage.runtime}", active, limit: stage.replicas.len() }
+}
+
+priv fn destination(job: Job, clustered: bool) -> Node {
+    if job.sink is .Some(s) {
+        return Node { role: "sink", symbol: "sink", name: title(s.name), runtime: s.runtime.clone(),
+            description: "At-least-once delivery · ${s.runtime}", key: "@sink" }
+    }
+    Node { role: "sink", symbol: "sink", name: "Receipts", runtime: if clustered { "File" } else { "stdout" },
+        description: if clustered { "Durable receipt files" } else { "Caller-managed delivery" }, key: "@sink" }
+}
+
+priv fn operators(job: Job, sample: Snapshot) -> Vec<Node> {
+    let clustered = sample.cluster.is_some()
+    let nodes: Vec<Node> = [Node { role: "source", symbol: "source", name: "Input", runtime: "NDJSON",
+        description: if clustered { "Ordered input queue" } else { "Ordered batches · stdin" }, key: "@input" }]
+    for stage in job.stages { nodes.push(stage_node(stage)) }
+    let width = if job.window_ms % 1000 == 0 { "${job.window_ms / 1000}s" } else { "${job.window_ms}ms" }
+    nodes.push(Node { role: "window", symbol: "window", key: "@window", name: "Window", runtime: "$width · Blood",
+        description: "Tumbling sum & count · $width · ${job.shards} shards", active: job.workers.len(), limit: job.workers.len() })
+    nodes.push(destination(job, clustered))
+    if sample.cluster is .Some(c) {
+        for j in c.jobs {
+            if j.job != job.job || j.revision != job.revision { continue }
+            let online = !j.suspended && !j.workers.is_empty() && !j.owner.is_empty()
+            for i in 0..nodes.len() {
+                for op in j.operators {
+                    if op.name == nodes[i].key {
+                        nodes[i].active = op.active
+                        nodes[i].limit = op.capacity
+                        nodes[i].pinned = op.pinned
+                        nodes[i].adjustable = online && sample.controls && sample.time.to_i64() - c.time <= c.ttl
+                    }
+                }
+                if !online { nodes[i].active = 0 }
+            }
+        }
+    }
+    nodes
+}
+
+priv fn quantity(n: u64) -> str {
+    if n == 1 { "1 instance" } else { "$n instances" }
+}
+
+priv fn node_button(n: Node, i: u64, selected: bool) -> str {
+    let name = esc(n.name)
+    let badge = if n.role == "source" || n.role == "sink" { "" } else {
+        "<span class=\"replicas\" aria-label=\"${quantity(n.active)}\">×${n.active}</span>"
+    }
+    """
+    <button class="node ${n.role}" data-action="node" data-preview="op-$i" value="$i" aria-haspopup="dialog" aria-pressed="$selected">
+      <em>${icon(n.symbol)}</em><strong>$name</strong><small>${esc(n.runtime)}</small>$badge
+    </button>
+    """
+}
+
+priv fn edge(i: u64, label: str, selected: bool) -> str {
+    """
+    <button class="edge" data-action="edge" data-preview="line-$i" value="$i" aria-label="Inspect ${esc(label)}" aria-pressed="$selected" aria-haspopup="dialog">
+      <svg aria-hidden="true" viewBox="0 0 35 14" preserveAspectRatio="none"><path vector-effect="non-scaling-stroke" d="M0 7H33l-6 -4m6 4-6 4"/></svg>
+    </button>
+    """
+}
+
+priv fn topology(s: Sample, req: Request) -> str {
+    let state = req.state
+    let nodes = operators(s.job, req.sample)
+    let selected = if state.node < nodes.len() { state.node } else { 0u64 }
+    let link = state.edge && selected + 1 < nodes.len()
+    let graph = ""
+    let tips = ""
+    let instances = 0u64
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        if i > 0 && i + 1 < nodes.len() { instances = instances + n.active }
+        graph.push(node_button(n, i, !link && selected == i))
+        tips.push(hover_card(req, s, nodes, i, false))
+        if i + 1 < nodes.len() {
+            graph.push(edge(i, route_name(nodes, i), link && selected == i))
+            tips.push(hover_card(req, s, nodes, i, true))
+        }
+    }
+    let n = nodes[selected]
+    let stats = op_stats(s, selected)
+    let info = if link { route_name(nodes, selected) } else { n.name.clone() }
+    let desc = if link { stream_stats(s, selected) } else { n.description.clone() }
+    let expanded = if state.expanded { "expanded" } else { "" }
+    let label = if state.expanded { "Close expanded topology" } else { "Expand topology" }
+    let glyph = if state.expanded { "M5 5l14 14M5 19L19 5" } else { "M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5" }
+    let panel = if state.panel { inspector(req, s, nodes, selected, link) } else { "" }
+    """
+    <section class="box topo $expanded">
+      <div class="row"><h2>Topology</h2><div class="right"><span>${nodes.len() - 2} operators · ${quantity(instances)}</span>
+        <button data-action="expand" aria-expanded="${state.expanded}" aria-label="$label" title="$label"><svg viewBox="0 0 24 24"><path d="$glyph"/></svg></button>
+      </div></div>
+      <div class="canvas"><div id="graph" class="compact">$graph</div></div>
+      <div hidden>$tips</div>
+      <div id="nodeInfo"><strong>${esc(info)}</strong> · ${esc(desc)}<span class="trace">${esc(stats)}</span></div>
+      <div class="inspectHint">Hover for a preview · Select an operator or connection to inspect the stream</div>
+    </section>
+    $panel
+    """
+}

@@ -1,0 +1,1 @@
+{"offset":1,"watermark":10000,"events":[{"key":"Rack1/p1","ts":100,"value":2120},{"key":"rack1/p2","ts":110,"value":1850},{"key":"rack1/p3","ts":130,"value":1760},{"key":"rack2/p4","ts":140,"value":7000}]}

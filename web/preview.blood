@@ -1,0 +1,178 @@
+namespace dashboard
+
+priv fn route_name(nodes: Vec<Node>, i: u64) -> str {
+    "${nodes[i].name} → ${nodes[i + 1].name}"
+}
+
+priv fn stream_stats(s: Sample, from: u64) -> str {
+    if from == 0 { return "${number(s.last_input)} input records" }
+    if from > s.job.stages.len() { return "${number(s.last_closed)} closed windows · ${s.last_late} late events" }
+    if from > s.trace.len() { return "No sample yet" }
+    "${number(s.trace[from - 1].output)} records"
+}
+
+priv fn op_stats(s: Sample, i: u64) -> str {
+    if i == 0 { return stream_stats(s, 0) }
+    if i <= s.job.stages.len() {
+        if i > s.trace.len() { return "No sample yet" }
+        let stat = s.trace[i - 1]
+        return "Last batch · ${number(stat.input)} in → ${number(stat.output)} out · ${millis(stat.elapsed_us)} ms"
+    }
+    if i == s.job.stages.len() + 1 {
+        return "${s.open_count} open · ${s.last_closed} closed · ${s.last_late} late · ${millis(s.window_us)} ms"
+    }
+    if !s.job.sink.is_some() { return "${s.last_closed} closed windows" }
+    if s.unacked { return "Awaiting sink ACK" }
+    if s.offset == 0 { return "No deliveries yet" }
+    "Confirmed offset ${s.offset} · ${s.last_closed} closed windows"
+}
+
+priv fn records(rows: Vec<Event>, compact: bool) -> str {
+    if rows.is_empty() { return "<p class=\"sampleEmpty\">No records in this batch</p>" }
+    let body = ""
+    for e in rows {
+        body.push("<tr><td>${esc(e.key)}</td><td>${e.value}</td><td>${e.ts}</td></tr>")
+        if compact { break }
+    }
+    "<table><thead><tr><th>Key</th><th>Value</th><th>Event time · ms</th></tr></thead><tbody>$body</tbody></table>"
+}
+
+priv fn closed_rows(s: Sample, compact: bool) -> str {
+    if s.windows.is_empty() { return "<p class=\"sampleEmpty\">Waiting for a window to close</p>" }
+    let body = ""
+    for w in s.windows {
+        body.push("<tr><td>${esc(w.key)}</td><td>${w.count}</td><td>${w.sum}</td><td>${w.end}</td></tr>")
+        if compact { break }
+    }
+    let offset = if s.window_offset == 0 { s.offset } else { s.window_offset }
+    """
+    <p class="sampleEmpty">Latest closed windows · Batch $offset</p>
+    <table><thead><tr><th>Key</th><th>Count</th><th>Sum</th><th>End · ms</th></tr></thead><tbody>$body</tbody></table>
+    """
+}
+
+priv fn stream_rows(s: Sample, from: u64, compact: bool) -> str {
+    if !s.preview { return "<p class=\"sampleEmpty\">Record previews are off</p>" }
+    if from == 0 { return records(s.inputs, compact) }
+    if from > s.job.stages.len() { return closed_rows(s, compact) }
+    if from > s.trace.len() { return "<p class=\"sampleEmpty\">No sample yet</p>" }
+    records(s.trace[from - 1].rows, compact)
+}
+
+priv fn hover_card(req: Request, s: Sample, nodes: Vec<Node>, i: u64, link: bool) -> str {
+    let name = if link { route_name(nodes, i) } else { nodes[i].name.clone() }
+    let id = if link { "line-$i" } else { "op-$i" }
+    let sub = if link {
+        "${nodes[i].description} → ${nodes[i + 1].description}"
+    } else { "${nodes[i].description} · ${quantity(nodes[i].active)}" }
+    let info = if link { "Connection · ${stream_stats(s, i)}" } else { op_stats(s, i) }
+    let freshness = if req.state.paused { "Paused" } else if req.offline { "Offline" } else { title(s.status) }
+    """
+    <div id="$id">
+      <div class="tipHead"><strong>${esc(name)}</strong><span>${esc(freshness)}</span></div>
+      <div class="tipSub">${esc(sub)}</div>
+      <div class="tipStat">${esc(info)}</div>
+      ${stream_rows(s, i, true)}
+      <div class="tipFoot">Select to inspect · Offset ${s.offset}</div>
+    </div>
+    """
+}
+
+priv fn controls(req: Request, n: Node) -> str {
+    if n.role != "stage" && n.role != "window" { return "" }
+    if !n.adjustable {
+        return "<div class=\"scaleBar\">${quantity(n.active)} · Capacity ${n.limit}</div>"
+    }
+    let minus = if n.active <= 1 || req.state.paused || req.offline { "disabled" } else { "" }
+    let plus = if n.active >= n.limit || req.state.paused || req.offline { "disabled" } else { "" }
+    let auto = if !n.pinned || req.state.paused || req.offline { "disabled" } else { "" }
+    let key = esc(n.key)
+    let mode = if n.pinned { "Manual" } else { "Automatic" }
+    """
+    <div class="scaleBar"><div><strong>Instances</strong><small>$mode · Capacity ${n.limit}</small></div>
+      <div class="stepper">
+        <button data-scale="$key" value="${n.active.saturating_sub(1)}" aria-label="Remove instance" $minus>−</button>
+        <b>${n.active}</b>
+        <button data-scale="$key" value="${n.active + 1}" aria-label="Add instance" $plus>+</button>
+      </div>
+      <button data-scale="$key" value="auto" aria-label="Restore autoscaling" $auto>Auto</button>
+    </div>
+    """
+}
+
+priv fn instance_table(s: Sample, i: u64) -> str {
+    if i == 0 || i > s.trace.len() { return "" }
+    let stat = s.trace[i - 1]
+    if stat.instances.is_empty() { return "" }
+    let rows = ""
+    for inst in stat.instances {
+        rows.push("<tr><td>${esc(inst.address)}</td><td>${inst.input}</td><td>${inst.output}</td><td>${millis(inst.elapsed_us)} ms</td></tr>")
+    }
+    """
+    <div class="dataBlock"><h3>Last batch requests</h3>
+    <table><thead><tr><th>Instance</th><th>In</th><th>Out</th><th>Latency</th></tr></thead><tbody>$rows</tbody></table></div>
+    """
+}
+
+priv fn endpoint_card(s: Sample, node: Node, index: u64, label: str) -> str {
+    """
+    <button data-action="node" value="$index">
+      <small>$label · ${quantity(node.active)}</small>
+      <strong>${esc(node.name)} ↗</strong>
+      <span>${esc(op_stats(s, index))}</span>
+    </button>
+    """
+}
+
+priv fn inspector(req: Request, s: Sample, nodes: Vec<Node>, i: u64, link: bool) -> str {
+    let n = nodes[i]
+    let panel = if link { "Connection" } else { "Operator" }
+    let heading = if link { route_name(nodes, i) } else { n.name.clone() }
+    let kind = if link { "${n.description} → ${nodes[i + 1].description}" } else { n.description.clone() }
+    let glyph = if link { "arrow" } else { n.symbol.clone() }
+    let stats = if link { stream_stats(s, i) } else { op_stats(s, i) }
+    let prev = if i == 0 { nodes.len() - 1 } else { i - 1 }
+    let next = (i + 1) % nodes.len()
+    let context = if link { "" } else { controls(req, n) }
+    let preview = ""
+    if !link && i > 0 && i + 1 < nodes.len() {
+        preview.push("<div class=\"dataBlock\"><h3>Input · ${stream_stats(s, i - 1)}</h3>${stream_rows(s, i - 1, false)}</div>")
+    }
+    let label = if link { "Records on this connection" } else if n.role == "sink" { "Received windows" } else { "Output" }
+    preview.push("<div class=\"dataBlock\"><h3>$label</h3>${stream_rows(s, i, false)}</div>")
+    let jump = ""
+    if link {
+        preview.push("<div class=\"routeStats\">")
+        preview.push(endpoint_card(s, n, i, "Upstream"))
+        preview.push(endpoint_card(s, nodes[next], next, "Downstream"))
+        preview.push("</div>")
+    } else {
+        jump = "<button class=\"jump\" data-jump>View source</button>"
+        preview.push(instance_table(s, i))
+        preview.push("<h3 class=\"sourceLabel\" tabindex=\"-1\">Operator source</h3>")
+        preview.push(operator_source(req, s.job, n))
+    }
+    let footer = if link {
+        "<button data-action=\"node\" value=\"$i\">From · ${esc(n.name)}</button><button data-action=\"node\" value=\"$next\">To · ${esc(nodes[next].name)}</button>"
+    } else {
+        "<button data-action=\"node\" value=\"$prev\">← Previous</button><span>${i + 1} of ${nodes.len()}</span><button data-action=\"node\" value=\"$next\">Next →</button>"
+    }
+    let stamp = if req.state.paused { "Paused" } else if req.offline { "Disconnected" } else { "Batch ${s.offset}" }
+    """
+    <div class="shade" data-dismiss>
+      <section class="reader" role="dialog" aria-modal="true" aria-labelledby="sourceTitle">
+        <div class="readerHead"><span>${icon(glyph)} $panel</span><small>$stamp</small>$jump
+          <button data-action="close" aria-label="Close inspector" title="Close (Esc)"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M6 18L18 6"/></svg></button>
+        </div>
+        <div class="inspectBody" tabindex="0">
+          <div class="readerMeta"><h2 id="sourceTitle">${esc(heading)}</h2><div>${esc(kind)}</div>
+            <span class="trace">${esc(stats)}</span>
+          </div>
+          $context
+          $preview
+        </div>
+        <footer>$footer</footer>
+      </section>
+    </div>
+    """
+}

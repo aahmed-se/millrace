@@ -1,0 +1,119 @@
+namespace dashboard
+
+priv fn sidebar(req: Request) -> str {
+    let list = ""
+    if req.sample.cluster.is_some() {
+        list.push("<button data-action=\"cluster\" aria-pressed=\"${req.state.cluster}\">${icon("worker")}<span>Cluster</span></button>")
+    }
+    let q = std.text.lower(req.state.query.trim())
+    for sample in req.sample.jobs {
+        let id = sample.job.job
+        let label = title(id)
+        if !std.text.lower("$id $label").contains(q) { continue }
+        let selected = !req.state.cluster && req.state.job == id
+        let status = esc(sample.status)
+        list.push("""
+        <button data-action="job" value="${esc(id)}" aria-pressed="$selected">${icon("job")}
+          <span>${esc(label)}</span><i class="$status" title="$status"></i>
+        </button>
+        """)
+    }
+    if list.is_empty() { list = "<p>No matching jobs</p>" }
+    let health = if req.offline { "Disconnected" } else if req.state.paused { "Display paused" } else { "Monitor connected" }
+    let indicator = if req.offline { "failed" } else if req.state.paused { "idle" } else { "" }
+    """
+    <aside>
+      <div class="brand">
+        <svg viewBox="0 0 38 38" width="31" height="31" aria-hidden="true"><rect width="38" height="38" rx="10" fill="#7661ef"/>
+          <path d="M6 23L14 12L17 18L11 26H6Z M15 26L25 12H31L21 26Z" fill="#fff"/><path d="M25 26L31 18V26Z" fill="#cdc6ff"/>
+        </svg>Millrace
+      </div>
+      <div class="side-main">
+        <div class="side-label">Jobs <span>${req.sample.jobs.len()}</span></div>
+        <label class="search"><svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg>
+          <input type="search" data-action="search" placeholder="Find a job" aria-label="Find a job" id="search"><kbd>/</kbd>
+        </label>
+        <nav aria-label="Streaming jobs">$list</nav>
+      </div>
+      <div class="foot"><div><i class="$indicator"></i>$health</div>Millrace 0.1.0 · Blood</div>
+    </aside>
+    """
+}
+
+priv fn header(req: Request) -> str {
+    let label = if req.state.cluster { "Cluster" } else if req.state.job.is_empty() { "Overview" } else { esc(title(req.state.job)) }
+    let paused = req.state.paused
+    let action = if paused { "Resume" } else { "Live" }
+    let glyph = if paused { "M4 2l9 6-9 6Z" } else { "M5 3v10M11 3v10" }
+    let timestamp = if req.offline { "Disconnected" } else { "Updated ${clock(req.sample.time, req.zone)}" }
+    """
+    <header>
+      <div class="crumb"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/>
+        <rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/>
+        <rect x="14" y="14" width="7" height="7" rx="1.5"/></svg> Jobs <b>/</b> <strong>$label</strong>
+      </div>
+      <div class="live"><span id="timestamp">$timestamp</span>
+        <button id="pause" data-action="pause" aria-pressed="$paused" title="Pause or resume display updates"><i></i>$action
+          <svg viewBox="0 0 16 16"><path d="$glyph"/></svg>
+        </button>
+      </div>
+    </header>
+    """
+}
+
+priv fn stat(label: str, count: u64) -> str {
+    "<div><label>$label</label><strong>${number(count)}</strong></div>"
+}
+
+priv fn delivery(s: Sample) -> str {
+    let ack = if s.unacked { "Awaiting sink ACK" } else if s.pending { "Input pending" }
+        else if s.status == "failed" { "Processing failed" } else if !s.job.sink.is_some() { "Caller-managed" }
+        else if s.offset > 0 { "Last delivery confirmed" } else { "No deliveries yet" }
+    let flag = if s.unacked || s.pending || s.status == "failed" { "failed" } else { "" }
+    """
+    <section class="box state">
+      <div class="row"><h2>State &amp; delivery</h2><span id="ack" class="$flag">$ack</span></div>
+      <div class="positions">
+        <span>Committed offset <strong>${number(s.offset)}</strong></span>
+        <span title="Event-time watermark in milliseconds">Watermark <strong>${s.watermark} ms</strong></span>
+      </div>
+      <div id="details">
+        ${stat("Input events", s.totals.input)}${stat("Open windows", s.open_count)}
+        ${stat("Closed windows", s.totals.closed)}${stat("Filtered events", s.totals.filtered)}
+        ${stat("Late events", s.totals.late)}${stat("Shard failovers", s.totals.failovers)}
+      </div>
+    </section>
+    """
+}
+
+priv fn details(req: Request, s: Sample) -> str {
+    let j = s.job
+    let status = esc(s.status)
+    let mode = if j.sink.is_some() { "At least once" } else { "Standard output" }
+    let store = if j.metadata == "oxia" { "Oxia" } else { "Local" }
+    let window = if j.window_ms % 1000 == 0 { "${j.window_ms / 1000}s" } else { "${j.window_ms}ms" }
+    """
+    <div class="heading"><h1>${esc(title(j.job))}</h1><span id="status" class="$status"><i class="$status"></i>$status</span></div>
+    <div id="meta">${esc(j.revision)} <b>·</b> $mode <b>·</b> ${j.shards} shards <b>·</b> $window tumbling window <b>·</b> $store metadata</div>
+    ${cluster_link(req.sample, j.job)}
+    ${throughput(req, s)}
+    ${topology(s, req)}
+    ${delivery(s)}
+    """
+}
+
+priv fn page(req: Request, index: u64) -> str {
+    let warning = if req.offline { "Monitor unavailable. Retrying…" } else { "" }
+    let content = if req.state.cluster {
+        if req.sample.cluster is .Some(c) { cluster_page(c, req.sample) }
+        else { "<div class=\"box empty\">Cluster data unavailable. Start the monitor with a cluster configured.</div>" }
+    } else if req.sample.jobs.is_empty() {
+        "<div class=\"box empty\">No jobs found. Start a coordinator with MILLRACE_MONITOR=1 and point the monitor at its state directory.</div>"
+    } else { details(req, req.sample.jobs[index]) }
+    """
+    <div style="${theme()}" class="app">
+      ${sidebar(req)}
+      <main>${header(req)}<div class="page"><div class="warning" role="status">$warning</div>$content</div></main>
+    </div>
+    """
+}

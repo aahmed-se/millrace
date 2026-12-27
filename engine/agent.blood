@@ -1,0 +1,121 @@
+namespace millrace
+
+priv fn heartbeat(s: Store, me: Member)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Fault }
+{
+    loop {
+        std.tasks.sleep(std.time.millis(850)) ?? return
+        let accepted = true
+        try { accepted = register(s, me, false)? }
+        catch { Fault { message } => std.sys.Stdio.eprintln("heartbeat: $message") }
+        if !accepted { fail bad("node identity belongs to a newer process") }
+    }
+}
+
+priv fn receipt_file(s: Store, cp: Checkpoint)
+    needs { std.sys.Fs } fails { Fault }
+{
+    if cp.batch.offset == 0 || cp.unacked { return }
+    let path = "${s.dir}/output/${cp.batch.offset}.json"
+    if !(std.sys.Fs.exists(path) ?? fail bad("cannot inspect receipt")) {
+        std.sys.Fs.write(path, std.bytes.of_str(std.json.encode(cp.receipt))) ?? fail bad("cannot persist receipt")
+    }
+}
+
+// Take a single batch at a time so each boundary can see a new placement
+// or a changed reducer count. Recreate a missing receipt after a crash.
+priv fn run_one(mut s: Store, job: Job)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { Fault }
+{
+    let plan = plan_for(job)?
+    let cp = restore(mut s, plan)?
+    let started = std.sys.Clock.now()
+    if cp.pending.is_some() || cp.unacked {
+        recover(job, plan, mut s, mut cp)?
+        receipt_file(s, cp)?
+        report(job, s, cp, "running", std.sys.Clock.now() - started)
+        return
+    }
+    receipt_file(s, cp)?
+    let path = "${s.dir}/input/${cp.batch.offset + 1}.json"
+    if !(std.sys.Fs.exists(path) ?? fail bad("cannot inspect input")) {
+        report(job, s, cp, "idle", 0)
+        return
+    }
+    let raw = std.sys.Fs.read_text(path) ?? fail bad("cannot read input")
+    let batch = std.json.decode<Batch>(raw) ?? fail bad("invalid cluster batch")
+    accept_batch(batch, job, plan, mut s, mut cp)?
+    receipt_file(s, cp)?
+    report(job, s, cp, "running", std.sys.Clock.now() - started)
+}
+
+priv fn slot_tick(s: Store, me: Member, slot: u64) -> i64
+    needs { std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { Fault }
+{
+    let r = read_board(s)?
+    let now = wall_ms()
+    for i in 0..r.board.jobs.len() {
+        let a = r.board.jobs[i]
+        if a.owner != me.id || a.boot != me.boot || a.slot != slot || !active(r.board.nodes, a, now) { continue }
+        let dir = "${s.dir}/${a.spec.job}"
+        if !a.pending && !a.unacked {
+            let ready = std.sys.Fs.exists("$dir/input/${a.offset + 1}.json") ?? fail bad("cannot check source")
+            let known = std.sys.Fs.exists("$dir/monitor-${a.epoch}.json") ?? false
+            let done = a.offset == 0 || (std.sys.Fs.exists("$dir/output/${a.offset}.json") ?? false)
+            if !ready && known && done { return 185 }
+        }
+        let grant = Grant { index: i, owner: me.id.clone(), boot: me.boot.clone(), epoch: a.epoch, head: a.head.clone() }
+        let st = Store { preview: s.preview, monitor: true, dir, client: s.client.clone(), key: s.key.clone(), version: .None, grant: .Some(move grant) }
+        let job = a.spec.clone()
+        for k in 0..job.stages.len() {
+            if k < a.levels.len() { job.stages[k].instances = a.levels[k].scale.goal }
+        }
+        job.workers = worker_pool(r.board.nodes, a, now)
+        try { run_one(mut st, job)? }
+        catch {
+            Fault { message } => {
+                std.sys.Stdio.eprintln("${job.job} on ${me.id}: $message")
+                if st.grant is .Some(g) { retry_job(s, g)? }
+            }
+        }
+        // Drain a backlog immediately. Idle and unassigned slots poll more slowly.
+        return 1
+    }
+    850
+}
+
+priv fn slots(s: Store, me: Member)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random }
+{
+    let ids: Vec<u64> = []
+    for slot in 1..(me.slots + 1) { ids.push(slot) }
+    std.tasks.par_for(ids.view_of(), { slot =>
+        let delay = 1i64
+        loop {
+            std.tasks.sleep(std.time.millis(delay)) ?? break
+            try { delay = slot_tick(s, me, slot)? }
+            catch { Fault { message } => { delay = 850; std.sys.Stdio.eprintln("slot $slot: $message") } }
+        }
+    })
+}
+
+priv fn agent(s: Store, id: str, address: str, count: str)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { Fault }
+{
+    let size = std.num.parse_u64(count) ?? 0
+    if !identifier(id) || size == 0 || size > 16 { fail bad("expected node ID and 1..16 slots") }
+    let a = std.sys.SocketAddr.parse(address) ?? fail bad("invalid agent IP:port")
+    if address.ends_with(":0") || address.starts_with("0.0.0.0:") { fail bad("use an advertised IP and a fixed port") }
+    // Never advertise capacity until the local reducer port is ours.
+    let listener = std.sys.Net.listen(a, std.sys.ListenOptions {}) ?? fail bad("cannot bind node endpoint $address")
+    defer std.sys.Net.close_quiet(move listener)
+    let nonce = std.sys.Random.bytes(16) ?? fail bad("cannot create boot ID")
+    let boot = "${std.bytes.load_u64_be(nonce, 0)}-${std.bytes.load_u64_be(nonce, 8)}"
+    let me = Member { id: id.clone(), address: address.clone(), boot, slots: size, seen: 0 }
+    if !register(s, me, true)? { fail bad("duplicate live node, endpoint or cluster full") }
+    std.sys.Stdio.eprintln("node $id serving $size slots at $address")
+    let _ = all { serve_bound(address, listener)?, heartbeat(s, me)?, slots(s, me) }
+}

@@ -1,0 +1,96 @@
+namespace millrace
+
+priv struct ReadBoard { version: Option<u64>, board: Board }
+
+priv fn read_board(s: Store) -> ReadBoard needs { std.sys.Process } fails { Fault } {
+    let r = oxia(s, ["get", s.key.clone()])?
+    if r.status == .Code(3) { return ReadBoard { version: .None, board: Board {} } }
+    if r.status != .Code(0) { fail bad("cannot read cluster from Oxia") }
+    let doc = std.json.Cursor.new(r.stdout)
+    let version = doc.field("version") ?? fail bad("missing Oxia version")
+    let id = version.field("id") ?? fail bad("missing Oxia version id")
+    let v = id.as_u64() ?? fail bad("invalid Oxia version id")
+    let item = doc.field("text") ?? fail bad("missing cluster record")
+    let data = item.as_str() ?? fail bad("invalid cluster record")
+    let board = std.json.decode<Board>(data) ?? fail bad("corrupt cluster record")
+    ReadBoard { version: .Some(v), board }
+}
+
+// Retry only explicit CAS conflicts. After ambiguous errors always re-read.
+priv fn save_board(s: Store, r: ReadBoard) -> bool needs { std.sys.Process } fails { Fault } {
+    let data = std.json.encode(r.board)
+    if data.len() > MAX_BOARD { fail bad("cluster control record exceeds 48 KiB") }
+    let args: Vec<str> = if r.version is .Some(v) {
+        ["cas", s.key.clone(), "$v", move data]
+    } else { ["create", s.key.clone(), move data] }
+    let out = oxia(s, move args)?
+    if out.status == .Code(4) { return false }
+    if out.status != .Code(0) { fail bad("uncertain Oxia write, re-read cluster state") }
+    true
+}
+
+priv fn publish(s: Store, grant: Grant, file: str, cp: Checkpoint)
+    needs { std.sys.Process, std.sys.Clock } fails { Fault }
+{
+    for _ in 0..32 {
+        let r = read_board(s)?
+        if !owns(r.board, grant, wall_ms()) { fail bad("assignment changed, checkpoint fenced") }
+        let i = grant.index
+        r.board.jobs[i].head = file.clone()
+        r.board.jobs[i].offset = cp.batch.offset
+        r.board.jobs[i].watermark = cp.batch.watermark
+        r.board.jobs[i].pending = cp.pending.is_some()
+        r.board.jobs[i].unacked = cp.unacked
+        if save_board(s, r)? { return }
+    }
+    fail bad("cluster checkpoint contention")
+}
+
+priv fn ensure_owner(s: Store) needs { std.sys.Process, std.sys.Clock } fails { Fault } {
+    if s.grant is .Some(g) {
+        let r = read_board(s)?
+        if !owns(r.board, g, wall_ms()) { fail bad("stale assignment, delivery fenced") }
+    }
+}
+
+priv fn register(s: Store, me: Member, first: bool) -> bool
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Fault }
+{
+    for _ in 0..32 {
+        let r = read_board(s)?
+        let now = wall_ms()
+        let pos = r.board.nodes.len()
+        for j in 0..r.board.nodes.len() {
+            let n = r.board.nodes[j]
+            if n.id == me.id {
+                if n.boot != me.boot && (!first || alive(n, now)) { return false }
+                pos = j
+            } else if n.address == me.address && alive(n, now) { return false }
+        }
+        let current = me.clone()
+        current.seen = now
+        if pos == r.board.nodes.len() {
+            if !first || pos >= 32 { return false }
+            r.board.nodes.push(move current)
+        } else { r.board.nodes[pos] = move current }
+        schedule(mut r.board, now)
+        sample_pressure(s, mut r.board, now)
+        if save_board(s, r)? { return true }
+    }
+    fail bad("heartbeat contention")
+}
+
+priv fn retry_job(s: Store, g: Grant) needs { std.sys.Process, std.sys.Clock } fails { Fault } {
+    for _ in 0..32 {
+        let r = read_board(s)?
+        let now = wall_ms()
+        if !owns(r.board, g, now) { return }
+        let i = g.index
+        release_job(mut r.board.jobs[i], "task retry")
+        r.board.jobs[i].failures = r.board.jobs[i].failures + 1
+        r.board.jobs[i].avoid = g.owner.clone()
+        r.board.jobs[i].retry_at = now + 1500
+        if save_board(s, r)? { return }
+    }
+    fail bad("retry contention")
+}

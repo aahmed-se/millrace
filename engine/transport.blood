@@ -1,0 +1,154 @@
+namespace millrace
+
+// A single request and reply per connection. Frame length is unsigned big-endian.
+priv fn send_frame(fd: std.os.Fd, body: str)
+    needs { std.sys.Net } fails { Fault }
+{
+    if body.len() > MAX_FRAME { fail bad("frame exceeds 8 MiB") }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 4)
+    out.push_u32_be(body.len().to_u32())
+    out.push_str(body)
+    std.sys.Net.send(fd, out) ?? fail bad("socket send failed")
+}
+
+priv fn read_frame(fd: std.os.Fd) -> str needs { std.sys.Net } fails { Fault } {
+    let buf = std.bytes.Bytes.new()
+    let size = 4u64
+    for pass in 0u64..2u64 {
+        while buf.len() < size {
+            let left = size - buf.len()
+            let got = std.sys.Net.recv_upto(fd, mut buf, left) ?? fail bad("socket receive failed")
+            if got == 0 { fail bad("incomplete frame") }
+        }
+        if pass == 0 {
+            size = std.bytes.load_u32_be(buf, 0).to_u64()
+            if size == 0 || size > MAX_FRAME { fail bad("invalid frame length") }
+            buf.clear()
+        }
+    }
+    buf.to_str() ?? fail bad("invalid UTF-8")
+}
+
+priv fn rpc(addr: str, body: str) -> str needs { std.sys.Net, std.tasks.Tasks } fails { Fault } {
+    let dest = std.sys.SocketAddr.parse(addr) ?? fail bad("invalid address $addr")
+    try {
+        with_timeout(std.time.seconds(3)) {
+            let fd = std.sys.Net.connect(dest, .Some(std.os.Timespec { sec: 1, nsec: 0 })) ?? fail bad("connect failed")
+            defer std.sys.Net.close_quiet(move fd)
+            send_frame(fd, body)?
+            read_frame(fd)?
+        }
+    } catch { std.tasks.Timeout { .. } => fail bad("RPC deadline exceeded"), _ => ? }
+}
+
+priv fn handle(fd: std.os.Fd) needs { std.sys.Net } fails { Fault } {
+    let body = read_frame(fd)?
+    let p = std.json.decode<Partition>(body) ?? fail bad("invalid reducer request")
+    let r = reduce(move p)?
+    send_frame(fd, std.json.encode(r))?
+}
+
+priv fn serve(addr: str) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { Fault } {
+    let a = std.sys.SocketAddr.parse(addr) ?? fail bad("expected an IP:port")
+    let listener = std.sys.Net.listen(a, std.sys.ListenOptions {}) ?? fail bad("cannot listen on $addr")
+    defer std.sys.Net.close_quiet(move listener)
+    serve_bound(addr, listener)?
+}
+
+priv fn serve_bound(addr: str, listener: std.os.Fd)
+    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { Fault }
+{
+    std.sys.Stdio.eprintln("reducer listening on $addr")
+    // A bounded number of independent requests. An idle connection occupies
+    // one reader, never the only path to a reducer. Join readers on shutdown.
+    let _ = all { serve_requests(listener)?, serve_requests(listener)?,
+                  serve_requests(listener)?, serve_requests(listener)? }
+}
+
+priv fn serve_requests(listener: std.os.Fd)
+    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { Fault }
+{
+    loop {
+        let fd = std.sys.Net.accept(listener) ?? fail bad("accept failed")
+        defer std.sys.Net.close_quiet(move fd)
+        try {
+            with_timeout(std.time.seconds(3)) { handle(fd)? }
+        } catch {
+            Fault { message } => std.sys.Stdio.eprintln(message)
+            std.tasks.Timeout { .. } => std.sys.Stdio.eprintln("request timeout")
+        }
+    }
+}
+
+priv struct Chunk { events: Vec<Event>, stat: InstanceStat }
+
+priv fn transform_chunk(stage: Stage, events: [Event], primary: u64) -> Chunk
+    needs { std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { Fault }
+{
+    let started = std.sys.Clock.now()
+    let name = stage.name
+    let request = "MR1\t$name\n"
+    for e in events { request.push("${e.ts}\t${e.value}\t${e.key}\n") }
+    let n = stage.replicas.len()
+    let reply = ""
+    let endpoint = ""
+    for i in 0..n {
+        let addr = stage.replicas[(primary + i) % n]
+        try {
+            reply = rpc(addr, request)?
+            endpoint = addr.clone()
+            break
+        } catch { Fault { message } => std.sys.Stdio.eprintln("$name $addr: $message") }
+    }
+    if !reply.starts_with("OK\t$name\n") || !reply.ends_with("\n") { fail bad("stage $name failed or returned the wrong protocol") }
+    let result: Vec<Event> = []
+    let rows = reply.lines()
+    for i in 1..rows.len() {
+        let f = rows[i].split("\t")
+        if f.len() != 3 || result.len() >= events.len() { fail bad("invalid result cardinality or fields from $name") }
+        let e = Event {
+            key: f[2].clone(),
+            ts: std.num.parse_u64(f[0]) ?? fail bad("bad timestamp from $name"),
+            value: std.num.parse_i64(f[1]) ?? fail bad("bad value from $name"),
+        }
+        validate_event(e)?
+        result.push(move e)
+    }
+    let stat = InstanceStat { address: endpoint, input: events.len(), output: result.len(),
+        elapsed_us: (std.sys.Clock.now() - started) / 1000 }
+    Chunk { events: result, stat }
+}
+
+priv struct TransformResult { events: Vec<Event>, stats: Vec<InstanceStat> }
+
+// A deterministic partition of a nonempty batch. Each contiguous range goes to
+// a different replica. The barrier reassembles surviving rows in source order.
+priv fn transform(stage: Stage, events: Vec<Event>, offset: u64) -> TransformResult
+    needs { std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { Fault }
+{
+    if stage.instances <= 1 || events.len() <= 1 {
+        let primary = if stage.instances == 0 { offset - 1 } else { 0u64 }
+        let result = transform_chunk(stage, events.view_of(), primary)?
+        return TransformResult { events: move result.events, stats: [move result.stat] }
+    }
+    let count = if stage.instances > events.len() { events.len() } else { stage.instances }
+    let ids: Vec<u64> = []
+    for i in 0..count { ids.push(i) }
+    let parts = std.tasks.par_map(ids.view_of(), { i =>
+        let start = i * events.len() / count
+        let end = (i + 1) * events.len() / count
+        try transform_chunk(stage, events.view_of()[start..end], i)
+    })
+    let merged: Vec<Event> = []
+    let stats: Vec<InstanceStat> = []
+    for part in move parts {
+        match move part {
+            .Err(err) => fail err
+            .Ok(chunk) => {
+                stats.push(move chunk.stat)
+                for row in move chunk.events { merged.push(move row) }
+            }
+        }
+    }
+    TransformResult { events: merged, stats }
+}

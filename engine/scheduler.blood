@@ -1,0 +1,143 @@
+namespace millrace
+
+// The control document is one Oxia key per cluster. A takeover and a
+// checkpoint compare-and-set the same version, including the current owner.
+priv const DEAD_MS: i64 = 5000
+priv const MAX_BOARD: u64 = 49152
+
+@derive(std.Json)
+priv struct Member {
+    id: str
+    boot: str
+    address: str
+    slots: u64
+    seen: i64
+}
+
+@derive(std.Json)
+priv struct Assignment {
+    spec: Job
+    levels: Vec<Level> = []
+    window_pin: u64 = 0
+    owner: str = ""
+    boot: str = ""
+    slot: u64 = 0
+    epoch: u64 = 0
+    head: str = ""
+    offset: u64 = 0
+    watermark: u64 = 0
+    pending: bool = false
+    unacked: bool = false
+    failures: u64 = 0
+    reason: str = "queued"
+    avoid: str = ""
+    retry_at: i64 = 0
+    suspended: bool = false
+    tail: u64 = 0
+    scale: ScaleState = ScaleState {}
+}
+
+@derive(std.Json)
+priv struct Board { nodes: Vec<Member> = [], jobs: Vec<Assignment> = [] }
+
+priv struct Grant { index: u64, owner: str, boot: str, epoch: u64, head: str }
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000 }
+
+priv fn alive(n: Member, now: i64) -> bool {
+    n.seen > now - DEAD_MS && n.seen <= now + DEAD_MS
+}
+
+priv fn active(nodes: Vec<Member>, a: Assignment, now: i64) -> bool {
+    for n in nodes {
+        if n.id == a.owner && n.boot == a.boot && alive(n, now) && a.slot > 0 && a.slot <= n.slots { return true }
+    }
+    false
+}
+
+priv fn owns(b: Board, g: Grant, now: i64) -> bool {
+    if g.index >= b.jobs.len() { return false }
+    let a = b.jobs[g.index]
+    !a.suspended && a.owner == g.owner && a.boot == g.boot && a.epoch == g.epoch &&
+        a.head == g.head && active(b.nodes, a, now)
+}
+
+priv fn release_job(mut a: Assignment, reason: str) {
+    a.owner = ""
+    a.boot = ""
+    a.slot = 0
+    a.reason = reason.clone()
+}
+
+priv fn count_on(b: Board, id: str) -> u64 {
+    let count = 0u64
+    for a in b.jobs { if a.owner == id { count = count + 1 } }
+    count
+}
+
+priv fn free_slot(b: Board, n: Member) -> u64 {
+    for slot in 1..(n.slots + 1) {
+        let used = for a in b.jobs {
+            if a.owner == n.id && a.slot == slot { break true }
+        } else { false }
+        if !used { return slot }
+    }
+    0
+}
+
+priv fn assign(mut b: Board, index: u64, node: u64) {
+    let slot = free_slot(b, b.nodes[node])
+    let who = b.nodes[node].id.clone()
+    let boot = b.nodes[node].boot.clone()
+    if b.jobs[index].epoch == 0 { b.jobs[index].reason = "initial" }
+    b.jobs[index].owner = move who
+    b.jobs[index].boot = move boot
+    b.jobs[index].slot = slot
+    b.jobs[index].epoch = b.jobs[index].epoch + 1
+    b.jobs[index].retry_at = 0
+    b.jobs[index].avoid = ""
+}
+
+// Keep working assignments sticky. Fill free capacity first, then move only
+// enough jobs to equalize counts across nodes with spare slots.
+priv fn schedule(mut b: Board, now: i64) {
+    for i in 0..b.jobs.len() {
+        if !b.jobs[i].owner.is_empty() && !active(b.nodes, b.jobs[i], now) {
+            release_job(mut b.jobs[i], "node lost")
+        }
+    }
+    for i in 0..b.jobs.len() {
+        if b.jobs[i].suspended || !b.jobs[i].owner.is_empty() || b.jobs[i].retry_at > now { continue }
+        let chosen = b.nodes.len()
+        let score = 1000u64
+        for j in 0..b.nodes.len() {
+            let n = b.nodes[j]
+            if !alive(n, now) || free_slot(b, n) == 0 { continue }
+            let load = count_on(b, n.id) + (if n.id == b.jobs[i].avoid { 100u64 } else { 0u64 })
+            if load < score { chosen = j; score = load }
+        }
+        if chosen < b.nodes.len() { assign(mut b, i, chosen) }
+    }
+    for _ in 0..b.jobs.len() {
+        let target = b.nodes.len()
+        let low = 1000u64
+        let high = 0u64
+        let source = ""
+        for j in 0..b.nodes.len() {
+            let n = b.nodes[j]
+            if !alive(n, now) { continue }
+            let load = count_on(b, n.id)
+            if load > high { high = load; source = n.id.clone() }
+            if load < low && load < n.slots { target = j; low = load }
+        }
+        if target == b.nodes.len() || high <= low + 1 { break }
+        for k in 0..b.jobs.len() {
+            let i = b.jobs.len() - 1 - k
+            if b.jobs[i].owner == source {
+                release_job(mut b.jobs[i], "rebalance")
+                assign(mut b, i, target)
+                break
+            }
+        }
+    }
+}

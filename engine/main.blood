@@ -1,0 +1,144 @@
+namespace millrace
+
+priv const HELP: str = "millrace agent GROUP SHARED_DIR NODE IP:PORT SLOTS | submit GROUP SHARED_DIR JOB.json | enqueue GROUP SHARED_DIR JOB | scale GROUP JOB STAGE COUNT|auto | cluster GROUP | pause GROUP JOB | resume GROUP JOB\nmillrace worker IP:PORT | run JOB.json STATE_DIR | inspect JOB.json STATE_DIR\nSet MILLRACE_OXIA_CLIENT and OXIA_ADDR together for versioned shared checkpoints."
+
+priv fn emit(text: str) needs { std.sys.Stdio } fails { Fault } {
+    std.sys.Stdio.write_out("$text\n") ?? fail bad("output failed, replay the last input")
+}
+
+priv fn accept_batch(move b: Batch, j: Job, plan: Plan, mut s: Store, mut cp: Checkpoint)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { Fault }
+{
+    if j.sink.is_some() {
+        // Accept exactly one input. Do not read the next until the sink confirms this one.
+        check_batch(b, cp.batch.offset, cp.batch.watermark)?
+        cp.pending = .Some(move b)
+        commit(mut s, cp)?
+        recover(j, plan, mut s, mut cp)?
+    } else {
+        let next = advance(j, plan, b, cp, s.monitor, s.preview, mut s.trace, mut s.window_us)?
+        commit(mut s, next)?
+        cp = move next
+    }
+}
+
+priv fn process_line(line: str, j: Job, plan: Plan, mut s: Store, mut cp: Checkpoint)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { Fault }
+{
+    if line.is_empty() { return }
+    let started = std.sys.Clock.now()
+    let b = std.json.decode<Batch>(line) ?? fail bad("invalid batch JSON")
+    if b.offset == cp.batch.offset && b.offset != 0 {
+        if b != cp.batch { fail bad("different input at the last committed offset") }
+        emit(std.json.encode(cp.receipt))?
+        return
+    }
+    accept_batch(move b, j, plan, mut s, mut cp)?
+    report(j, s, cp, "running", std.sys.Clock.now() - started)
+    emit(std.json.encode(cp.receipt))?
+}
+
+priv fn stream(j: Job, plan: Plan, mut s: Store, mut cp: Checkpoint)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { Fault }
+{
+    let buf = std.bytes.Bytes.new()
+    let cursor = 0u64
+    loop {
+        let n = std.sys.Stdio.read_in_max(mut buf, 65536) ?? fail bad("cannot read stdin")
+        let first = 0u64
+        while cursor < buf.len() {
+            if buf.view_of()[cursor] == 10 {
+                if cursor - first > MAX_FRAME { fail bad("input line exceeds 8 MiB") }
+                let line = std.text.from_utf8_slice(buf.view_range(first, cursor)) ?? fail bad("invalid input UTF-8")
+                process_line(line, j, plan, mut s, mut cp)?
+                first = cursor + 1
+            }
+            cursor = cursor + 1
+        }
+        if first > 0 { buf.consume(first); cursor = buf.len() }
+        if buf.len() > MAX_FRAME { fail bad("input line exceeds 8 MiB") }
+        if n == 0 {
+            if !buf.is_empty() {
+                let line = buf.to_str() ?? fail bad("invalid input UTF-8")
+                process_line(line, j, plan, mut s, mut cp)?
+            }
+            break
+        }
+    }
+}
+
+priv fn dispatch(args: Vec<str>)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env }
+    fails { Fault }
+{
+    if args.len() == 1 && args[0] == "--help" { emit(HELP)?; return }
+    if args.len() == 5 && args[0] == "scale" {
+        scale_operator(control(args[1], "")?, args[2], args[3], args[4])?
+        return
+    }
+    if args.len() == 6 && args[0] == "agent" {
+        let ctl = control(args[1], args[2])?
+        agent(ctl, args[3], args[4], args[5])?
+        return
+    }
+    if args.len() == 4 && (args[0] == "submit" || args[0] == "enqueue") {
+        let ctl = control(args[1], args[2])?
+        if args[0] == "submit" { submit_job(ctl, args[3])? } else { enqueue(ctl, args[3])? }
+        return
+    }
+    if args.len() == 3 && (args[0] == "pause" || args[0] == "resume") {
+        suspend_job(control(args[1], "")?, args[2], args[0] == "pause")?
+        return
+    }
+    if args.len() == 2 && args[0] == "cluster" {
+        status(control(args[1], "")?, args[1])?
+        return
+    }
+    if args.len() == 2 && args[0] == "worker" { serve(args[1])?; return }
+    if args.len() != 3 || (args[0] != "run" && args[0] != "inspect") { fail bad(HELP.clone()) }
+    let raw = std.sys.Fs.read_text(args[1]) ?? fail bad("cannot read job")
+    let job = std.json.decode<Job>(raw) ?? fail bad("invalid job JSON")
+    let plan = plan_for(job)?
+    let client = std.sys.Env.var_non_empty("MILLRACE_OXIA_CLIENT") ?? ""
+    let addr = std.sys.Env.var_non_empty("OXIA_ADDR") ?? ""
+    if job.metadata == "oxia" && (client.is_empty() || addr.is_empty()) {
+        fail bad("oxia metadata needs both MILLRACE_OXIA_CLIENT and OXIA_ADDR")
+    }
+    if job.metadata == "local" && !client.is_empty() { fail bad("local job cannot use MILLRACE_OXIA_CLIENT") }
+    let dir = std.path.join(args[2], job.job)
+    std.sys.Fs.make_dir_all(dir) ?? fail bad("cannot create job directory")
+    let lock = std.sys.Fs.open("$dir/writer.lock", .ReadWriteCreateNoFollow) ?? fail bad("cannot open lock")
+    defer { let _ = try std.sys.Fs.close(move lock) }
+    if client.is_empty() && args[0] == "run" {
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking) ?? fail bad("local writer already active or lock unavailable")
+    }
+    let monitor = std.sys.Env.var("MILLRACE_MONITOR") == .Some("1")
+    let store = Store { preview: std.sys.Env.var("MILLRACE_PREVIEW") == .Some("1"), monitor, dir, client, key: "/millrace/v1/${job.job}/head", version: .None }
+    let cp = restore(mut store, plan)?
+    if args[0] == "inspect" { emit(std.json.encode(cp))?; return }
+    report(job, store, cp, "starting", 0)
+    try {
+        recover(job, plan, mut store, mut cp)?
+        stream(job, plan, mut store, mut cp)?
+        report(job, store, cp, "finished", 0)
+    } catch {
+        Fault { message } => {
+            report(job, store, cp, "failed", 0)
+            fail bad(move message)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            dispatch(std.os.args())?
+            0u8
+        } catch {
+            Fault { message } => { std.sys.Stdio.eprintln("millrace: $message"); 1u8 }
+        }
+    }
+}

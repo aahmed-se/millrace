@@ -1,0 +1,16 @@
+.blood/
+.build/
+.state/
+__pycache__/
+*.pyc
+*.class
+.DS_Store
+
+# Default output from blood build at the repository root
+/millrace
+
+# Local overrides and disposable runtime data
+.env
+.env.*
+*.log
+*.tmp

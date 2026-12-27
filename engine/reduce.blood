@@ -1,0 +1,70 @@
+namespace millrace
+
+// Stable FNV-1a across processes. Logical shards do not track the worker count.
+pub fn shard_of(key: str, shards: u64) -> u64 requires shards > 0 {
+    let h: u64 = 14695981039346656037
+    for i in 0..key.len() {
+        h = (h ^ key.byte(i).to_u64()).wrapping_mul(1099511628211u64)
+    }
+    h % shards
+}
+
+@derive(std.Json)
+priv struct Partition {
+    shard: u64
+    width: u64
+    before: u64
+    after: u64
+    open: Vec<Window>
+    events: Vec<Event>
+}
+
+@derive(std.Json)
+priv struct Partial {
+    failovers: u64 = 0
+    shard: u64
+    open: Vec<Window>
+    closed: Vec<Window>
+    late: Vec<Event>
+}
+
+// A reducer holds no process-local state. It can repeat the same transition on another node.
+priv fn reduce(move p: Partition) -> Partial fails { Fault } {
+    if p.width == 0 || p.width > 31_536_000_000 || p.after < p.before || p.after > MAX_WATERMARK ||
+       p.open.len() > MAX_EVENTS || p.events.len() > MAX_EVENTS { fail bad("invalid partition") }
+    let index = Map.new<str, u64>()
+    let windows = move p.open
+    for i in 0..windows.len() {
+        let w = windows[i]
+        if w.start > MAX_TIME || w.start % p.width != 0 || w.end != w.start + p.width || w.end <= p.before || w.count == 0 {
+            fail bad("invalid checkpoint window")
+        }
+        let k = "${w.start}:${w.key}"
+        if index.contains(k) { fail bad("duplicate checkpoint window") }
+        index.insert(move k, i)
+    }
+    let late: Vec<Event> = []
+    for e in move p.events {
+        validate_event(e)?
+        let start = e.ts - e.ts % p.width
+        let end = start + p.width
+        if end <= p.before { late.push(move e); continue }
+        let k = "$start:${e.key}"
+        if index.lookup(k) is .Some(i) {
+            let sum = windows[i].sum.checked_add(e.value) ?? fail bad("sum overflow")
+            let count = windows[i].count.checked_add(1) ?? fail bad("count overflow")
+            windows[i].sum = sum
+            windows[i].count = count
+        } else {
+            index.insert(move k, windows.len())
+            windows.push(Window { key: move e.key, start, end, count: 1, sum: e.value })
+        }
+    }
+    let open: Vec<Window> = []
+    let closed: Vec<Window> = []
+    for w in move windows {
+        if w.end <= p.after { closed.push(move w) } else { open.push(move w) }
+    }
+    if open.len() > MAX_EVENTS { fail bad("more than 8192 open windows in one shard") }
+    Partial { shard: p.shard, open, closed, late }
+}

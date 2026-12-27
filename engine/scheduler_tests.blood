@@ -1,0 +1,62 @@
+namespace millrace
+
+priv fn member(id: str, slots: u64) -> Member {
+    Member { id: id.clone(), boot: "boot-$id", address: "addr-$id", slots, seen: 10000 }
+}
+
+priv fn waiting(name: str) -> Assignment {
+    Assignment { spec: Job { job: name.clone(), revision: "v1", metadata: "oxia",
+        window_ms: 1000, shards: 8, stages: [], workers: ["local"] } }
+}
+
+test "placement respects slots, remains sticky and invalidates a stale boot" {
+    let b = Board { nodes: [member("alpha", 2), member("beta", 1)],
+                    jobs: [waiting("one"), waiting("two"), waiting("three"), waiting("four")] }
+    schedule(mut b, 11000)
+    assert b.jobs[0].owner == "alpha" && b.jobs[1].owner == "beta"
+    assert b.jobs[2].slot == 2 && b.jobs[3].owner.is_empty()
+    let g = Grant { index: 0, owner: "alpha", boot: "boot-alpha", epoch: 1, head: "" }
+    assert owns(b, g, 11000)
+    schedule(mut b, 11100)
+    assert owns(b, g, 11100)
+    b.jobs[0].head = "snap-9-1"
+    assert !owns(b, g, 11100)
+    b.nodes[0].boot = "replacement"
+    schedule(mut b, 11200)
+    assert b.jobs[0].epoch == 2 && b.jobs[0].head == "snap-9-1"
+    assert !owns(b, g, 11200)
+    schedule(mut b, 15000)
+    for j in b.jobs { assert j.owner.is_empty() }
+}
+
+test "scale after sustained pressure and clamp to registered capacity" {
+    let scale = ScaleState {}
+    tune(mut scale, 5, 2, 1000)
+    tune(mut scale, 5, 2, 1500)
+    assert scale.goal == 1
+    tune(mut scale, 4, 2, 2000)
+    assert scale.goal == 2
+    tune(mut scale, 9, 2, 3000)
+    tune(mut scale, 8, 2, 4000)
+    assert scale.goal == 2 && scale.limited
+    for i in 5..14 { tune(mut scale, 0, 2, i.to_i64() * 1000) }
+    assert scale.goal == 2 && !scale.limited
+    tune(mut scale, 0, 2, 14000)
+    assert scale.goal == 1 && scale.changes == 2
+}
+
+test "backlog tunes each operator within capacity and leaves manual pins alone" {
+    let a = waiting("one")
+    a.spec.stages = [
+        Stage { name: "pinned", replicas: ["a", "b"], instances: 1 },
+        Stage { name: "automatic", replicas: ["a", "b", "c"] }
+    ]
+    for i in 1..5 { tune_operators(mut a, 5, 2, i.to_i64() * 1000) }
+    let views = operator_views(a, 2)
+    assert views[0].active == 1 && views[0].pinned
+    assert views[1].active == 3 && !views[1].pinned
+    assert views[2].active == 2 && views[2].name == "@window"
+    for i in 5..25 { tune_operators(mut a, 0, 2, i.to_i64() * 1000) }
+    assert a.levels[1].scale.goal == 1 && a.scale.goal == 1
+    assert a.levels[0].scale.changes == 0
+}

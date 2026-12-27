@@ -1,0 +1,24 @@
+namespace dashboard
+
+test "range, selection and display controls live in Blood" {
+    let state = State {}
+    update(mut state, "range", "900")
+    update(mut state, "node", "7")
+    update(mut state, "expand", "")
+    update(mut state, "pause", "")
+    assert state.seconds == 900 && state.node == 7 && state.expanded && state.paused
+    update(mut state, "job", "other")
+    assert state.node == 1 && !state.expanded && state.paused
+    update(mut state, "range", "0")
+    assert state.seconds == 900
+}
+
+test "formatting keeps counter precision and handles midnight" {
+    assert number(18446744073709551615) == "18,446,744,073,709,551,615"
+    assert clock(0, 60) == "23:00:00"
+    assert clock(86399000, -120) == "01:59:59"
+    assert millis(1150) == "1.2"
+    assert title("thermal-alerts") == "Thermal alerts"
+    assert !esc("<svg onload=\"bad\">").contains("<")
+    assert theme().contains("--sunken:rgb(")
+}

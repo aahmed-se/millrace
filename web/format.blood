@@ -1,0 +1,49 @@
+namespace dashboard
+
+// All externally supplied strings cross this boundary before insertion into
+// text or quoted attributes. Only dashboard-owned fragments contain markup.
+priv fn esc(s: str) -> str { html.escape_attr(s) }
+
+priv fn title(s: str) -> str {
+    let name = s.replace("-", " ").replace("_", " ")
+    if name == "to celsius" { return "To Celsius" }
+    if name == "above 80c" { return "Above 80°C" }
+    if name.is_empty() || name.byte(0) >= 128 { return name }
+    "${std.text.upper(name[0..1])}${name[1..name.len()]}"
+}
+
+priv fn number(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn clock(ms: u64, zone: i64) -> str {
+    let local = ((ms / 1000 % 86400).to_i64() + 86400 - (zone % 1440) * 60).to_u64() % 86400
+    "${two(local / 3600)}:${two(local / 60 % 60)}:${two(local % 60)}"
+}
+
+priv fn rgb(color: u32) -> str {
+    "rgb(${color / 65536},${color / 256 % 256},${color % 256})"
+}
+
+priv fn theme() -> str {
+    let dark = ui.tokens.Theme.Dark
+    let base = rgb(dark.tone(.Base).rgb)
+    let sunken = rgb(dark.tone(.Sunken).rgb)
+    let raised = rgb(dark.tone(.Raised).rgb)
+    let overlay = rgb(dark.tone(.Overlay).rgb)
+    let selected = rgb(dark.tone(.Selected).rgb)
+    let ink = rgb(dark.ink(.Text).rgb)
+    let quiet = rgb(dark.ink(.Quiet).rgb)
+    let ok = rgb(dark.ink(.Ok).rgb)
+    let warn = rgb(dark.ink(.Warn).rgb)
+    let bad = rgb(dark.ink(.Danger).rgb)
+    "--base:$base;--sunken:$sunken;--raised:$raised;--overlay:$overlay;--selected:$selected;--ink:$ink;--muted:$quiet;--green:$ok;--warn:$warn;--bad:$bad"
+}

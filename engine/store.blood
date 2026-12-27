@@ -1,0 +1,102 @@
+namespace millrace
+
+// Oxia stores a versioned pointer. Workers never write files or talk to metadata.
+priv struct Store {
+    preview: bool = false
+    window_us: u64 = 0
+    grant: Option<Grant> = .None
+    trace: Vec<StageStat> = []
+    timing: ClusterTiming = ClusterTiming {}
+    monitor: bool
+    dir: str
+    client: str
+    key: str
+    version: Option<u64>
+}
+
+priv fn empty_checkpoint(plan: Plan) -> Checkpoint {
+    let batch = Batch { offset: 0, watermark: 0, events: [] }
+    let receipt = Receipt { job: plan.job.clone(), offset: 0, watermark: 0,
+        input: 0, filtered: 0, late: [], closed: [], open_count: 0 }
+    Checkpoint { plan: plan.clone(), batch, open: [], receipt }
+}
+
+priv fn oxia(s: Store, move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Fault } {
+    let cmd = std.sys.Command { program: s.client.clone(), args: move args, cwd: "",
+        stdout: .Capture, stderr: .Capture, timeout_ns: 12_000_000_000 }
+    std.sys.Process.run_status(cmd) ?? fail bad("Oxia client failed or timed out, restart to read the committed head")
+}
+
+priv fn restore(mut s: Store, plan: Plan) -> Checkpoint
+    needs { std.sys.Fs, std.sys.Process } fails { Fault }
+{
+    let file = "latest"
+    if s.grant is .Some(g) {
+        if g.head.is_empty() { return empty_checkpoint(plan) }
+        file = g.head.clone()
+        if !identifier(file) || !file.starts_with("snap-") { fail bad("unsafe cluster checkpoint name") }
+    } else if !s.client.is_empty() {
+        let res = oxia(s, ["get", s.key.clone()])?
+        if res.status == .Code(3) { return empty_checkpoint(plan) }
+        if res.status != .Code(0) { fail bad("Oxia get failed: ${res.stderr}") }
+        let doc = std.json.Cursor.new(res.stdout)
+        let v = doc.field("version") ?? fail bad("missing Oxia version")
+        let id = v.field("id") ?? fail bad("missing Oxia id")
+        s.version = .Some(id.as_u64() ?? fail bad("invalid Oxia id"))
+        let text = doc.field("text") ?? fail bad("missing checkpoint name")
+        file = text.as_str() ?? fail bad("invalid checkpoint name")
+        if !identifier(file) || !file.starts_with("snap-") { fail bad("unsafe checkpoint name") }
+    } else {
+        let exists = std.sys.Fs.exists("${s.dir}/latest") ?? fail bad("cannot stat checkpoint")
+        if !exists { return empty_checkpoint(plan) }
+    }
+    let data = std.sys.Fs.read_text("${s.dir}/$file") ?? fail bad("cannot read checkpoint $file")
+    let cp = std.json.decode<Checkpoint>(data) ?? fail bad("corrupt checkpoint $file")
+    if cp.plan != plan { fail bad("job semantics changed, start a new job or restore the original plan") }
+    if cp.pending is .Some(input) {
+        if cp.unacked || plan.sink.is_empty() { fail bad("invalid durable inbox") }
+        check_batch(input, cp.batch.offset, cp.batch.watermark)?
+    }
+    if cp.unacked && (plan.sink.is_empty() || cp.batch.offset == 0) { fail bad("invalid delivery state") }
+    if (cp.batch.offset == 0 && cp.pending.is_none()) || cp.batch.offset >= std.i64.MAX.to_u64() ||
+       cp.batch.offset != cp.receipt.offset || cp.batch.watermark != cp.receipt.watermark ||
+       cp.open.len() != cp.receipt.open_count || cp.receipt.job != plan.job {
+        fail bad("inconsistent checkpoint")
+    }
+    move cp
+}
+
+priv fn commit(mut s: Store, cp: Checkpoint)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { Fault }
+{
+    let data = std.bytes.of_str(std.json.encode(cp))
+    if s.client.is_empty() {
+        std.sys.Fs.write("${s.dir}/latest", data) ?? fail bad("cannot persist local checkpoint")
+        return
+    }
+    let nonce = std.sys.Random.bytes(16) ?? fail bad("cannot generate checkpoint id")
+    let a = std.bytes.load_u64_be(nonce, 0)
+    let b = std.bytes.load_u64_be(nonce, 8)
+    let name = "snap-$a-$b"
+    let started = std.sys.Clock.now()
+    std.sys.Fs.write("${s.dir}/$name", data) ?? fail bad("cannot persist shared checkpoint")
+    if s.grant is .Some(g) {
+        let written = std.sys.Clock.now()
+        s.timing.snapshot_us = s.timing.snapshot_us + (written - started) / 1000
+        publish(s, g, name, cp)?
+        s.timing.metadata_us = s.timing.metadata_us + (std.sys.Clock.now() - written) / 1000
+        let updated = g.clone()
+        updated.head = name.clone()
+        s.grant = .Some(move updated)
+        return
+    }
+    let args: Vec<str> = if s.version is .Some(old) {
+        ["cas", s.key.clone(), "$old", name.clone()]
+    } else { ["create", s.key.clone(), name.clone()] }
+    let res = oxia(s, move args)?
+    if res.status == .Code(4) { fail bad("Oxia version conflict, another coordinator committed first") }
+    if res.status != .Code(0) { fail bad("Oxia commit uncertain, restart from head: ${res.stderr}") }
+    let doc = std.json.Cursor.new(res.stdout)
+    let field = doc.field("id") ?? fail bad("missing Oxia commit id, restart from head")
+    s.version = .Some(field.as_u64() ?? fail bad("invalid Oxia commit id, restart from head"))
+}

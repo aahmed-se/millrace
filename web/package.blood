@@ -1,0 +1,12 @@
+Package {
+    name: "millrace-dashboard"
+    version: "0.1.0"
+    toolchain: "0.0.24"
+    entry: "dashboard.draw"
+    caps: []
+    deps: [
+        Dep { name: "ui.tokens", source: .Blood, caps: [] },
+        Dep { name: "html", source: .Blood, caps: [] },
+    ]
+    ffi: Ffi { symbols: ["millrace_draw"] }
+}

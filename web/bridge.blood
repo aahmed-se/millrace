@@ -1,0 +1,156 @@
+namespace dashboard
+
+// Request holds the previous UI state and one browser event. Server samples are
+// read directly from JSON in Wasm, preserving u64 counters past 2^53.
+@derive(std.Json)
+priv struct State {
+    job: str = ""
+    query: str = ""
+    node: u64 = 1
+    seconds: u64 = 60
+    expanded: bool = false
+    paused: bool = false
+    panel: bool = false
+    edge: bool = false
+    cluster: bool = false
+}
+
+@derive(std.Json)
+priv struct Request {
+    state: State
+    action: str
+    value: str
+    width: u64
+    height: u64
+    zone: i64
+    offline: bool
+    sample: Snapshot
+    sources: Vec<Source> = []
+}
+
+@derive(std.Json)
+priv struct Frame { state: State, markup: str }
+
+@derive(std.Json)
+priv struct Snapshot { controls: bool = false, time: u64, jobs: Vec<Sample>, cluster: Option<Cluster> = .None }
+
+@derive(std.Json)
+priv struct Stage { name: str, replicas: Vec<str>, runtime: str = "External", kind: str = "transform", instances: u64 = 0 }
+
+@derive(std.Json)
+priv struct Job {
+    job: str
+    revision: str
+    window_ms: u64
+    shards: u64
+    metadata: str
+    workers: Vec<str>
+    stages: Vec<Stage>
+    sink: Option<Stage> = .None
+}
+
+@derive(std.Json, Copy)
+priv struct Totals { input: u64, filtered: u64, closed: u64, late: u64, failovers: u64 }
+
+@derive(std.Json)
+priv struct Event { key: str, ts: u64, value: i64 }
+
+@derive(std.Json)
+priv struct Window { key: str, start: u64, end: u64, count: u64, sum: i64 }
+
+@derive(std.Json)
+priv struct InstanceStat { address: str, input: u64, output: u64, elapsed_us: u64 }
+
+@derive(std.Json)
+priv struct StageStat {
+    input: u64
+    output: u64
+    elapsed_us: u64
+    rows: Vec<Event> = []
+    instances: Vec<InstanceStat> = []
+}
+
+@derive(std.Json)
+priv struct Sample {
+    trace: Vec<StageStat> = []
+    preview: bool = false
+    inputs: Vec<Event> = []
+    windows: Vec<Window> = []
+    window_offset: u64 = 0
+    last_input: u64 = 0
+    last_closed: u64 = 0
+    last_late: u64 = 0
+    window_us: u64 = 0
+    job: Job
+    status: str
+    updated_ms: i64
+    elapsed_us: u64
+    offset: u64
+    watermark: u64
+    open_count: u64
+    totals: Totals
+    pending: bool
+    unacked: bool
+    history: Vec<Vec<f64>>
+}
+
+priv fn update(mut state: State, action: str, value: str) {
+    if action == "cluster" || (action == "job" && value == "@cluster") {
+        state.cluster = true
+        state.panel = false
+        state.expanded = false
+    } else if action == "job" {
+        state.cluster = false
+        state.panel = false
+        state.job = value.clone()
+        state.edge = false
+        state.node = 1
+        state.expanded = false
+    } else if action == "node" || action == "edge" {
+        state.edge = action == "edge"
+        state.panel = true
+        state.node = std.num.parse_u64(value) ?? 0
+    } else if action == "search" {
+        state.query = value.clone()
+    } else if action == "range" {
+        let seconds = std.num.parse_u64(value) ?? 60
+        if seconds == 60 || seconds == 300 || seconds == 900 { state.seconds = seconds }
+    } else if action == "pause" {
+        state.paused = !state.paused
+    } else if action == "expand" {
+        state.expanded = !state.expanded
+    } else if action == "close" || (action == "escape" && state.panel) {
+        state.panel = false
+    } else if action == "escape" {
+        state.expanded = false
+    }
+}
+
+priv fn render(mut req: Request) -> str {
+    update(mut req.state, req.action, req.value)
+    let index: u64 = 0
+    let jobs = req.sample.jobs.len()
+    for i in 0..jobs {
+        if req.sample.jobs[i].job.job == req.state.job { index = i }
+    }
+    if jobs > 0 {
+        let selected = req.sample.jobs[index].job.job.clone()
+        if selected != req.state.job { req.state.node = 1; req.state.panel = false }
+        req.state.job = move selected
+    } else { req.state.panel = false }
+    let markup = page(req, index)
+    std.json.encode(Frame { state: req.state.clone(), markup })
+}
+
+// The browser owns both byte buffers. If the frame does not fit, return
+// the required capacity without writing anything. No retained host pointers.
+@export("millrace_draw")
+pub fn draw(data: [u8], mut out: [u8]) -> u32 {
+    let text = std.text.from_utf8_slice(data) ?? return 0
+    let req = std.json.decode<Request>(text) ?? return 0
+    let result = render(mut req)
+    if result.len() <= out.len() {
+        for i in 0..result.len() { out[i] = result.byte(i) }
+    }
+    result.len().to_u32()
+}

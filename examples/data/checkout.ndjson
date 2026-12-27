@@ -1,0 +1,1 @@
+{"offset":1,"watermark":5000,"events":[{"key":" EAST /shop-1/10","ts":100,"value":1000},{"key":"east/shop-2/25","ts":120,"value":401},{"key":"west/shop-3/105","ts":200,"value":500},{"key":"invalid","ts":300,"value":100}]}

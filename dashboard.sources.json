@@ -1,0 +1,29 @@
+[
+  {
+    "job": "checkout-revenue",
+    "revision": "v1",
+    "nodes": {
+      "@input": ["engine/main.blood", "process_line"],
+      "standardize": ["examples/python/checkout.py", "Standardize"],
+      "valid-order": ["examples/python/checkout.py", "ValidOrder"],
+      "net-cents": ["examples/python/checkout.py", "ApplyDiscount"],
+      "by-region": ["examples/python/checkout.py", "ByRegion"],
+      "@window": ["engine/reduce.blood", "reduce"],
+      "@sink": ["examples/python/journal.py", "Journal"]
+    }
+  },
+  {
+    "job": "thermal-alerts",
+    "revision": "v1",
+    "nodes": {
+      "@input": ["engine/main.blood", "process_line"],
+      "valid-probe": ["examples/java/SensorAlerts.java", "ValidProbe"],
+      "to-celsius": ["examples/java/SensorAlerts.java", "ToCelsius"],
+      "above-80c": ["examples/java/SensorAlerts.java", "Above"],
+      "excess-heat": ["examples/java/SensorAlerts.java", "ExcessHeat"],
+      "by-site": ["examples/java/SensorAlerts.java", "BySite"],
+      "@window": ["engine/reduce.blood", "reduce"],
+      "@sink": ["examples/java/Journal.java", "Journal"]
+    }
+  }
+]

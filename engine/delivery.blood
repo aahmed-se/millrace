@@ -1,0 +1,55 @@
+namespace millrace
+
+// A successful reply must refer to the exact logical delivery. Retry only the durable
+// outbox bytes. No recomputation between a published transition and its acknowledgement.
+priv fn deliver(target: Stage, cp: Checkpoint, mut s: Store)
+    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { Fault }
+{
+    let id = "${cp.plan.job}/${cp.plan.revision}/${cp.batch.offset}"
+    let request = "S1\t${target.name}\t$id\n${std.json.encode(cp.receipt)}"
+    let n = target.replicas.len()
+    for attempt in 0u64..3u64 {
+        if attempt > 0 {
+            std.tasks.sleep(std.time.millis(100 * attempt.to_i64())) ?? fail bad("cancelled with pending delivery $id")
+        }
+        for i in 0..n {
+            let started = std.sys.Clock.now()
+            ensure_owner(s)?
+            if s.grant.is_some() {
+                s.timing.metadata_us = s.timing.metadata_us + (std.sys.Clock.now() - started) / 1000
+            }
+            let addr = target.replicas[(cp.batch.offset - 1 + i) % n]
+            try {
+                let ack = rpc(addr, request)?
+                if ack == "ACK\t$id\n" { return }
+                std.sys.Stdio.eprintln("sink $addr returned a mismatched acknowledgement for $id")
+            } catch {
+                Fault { message } => std.sys.Stdio.eprintln("sink $addr for $id: $message")
+            }
+        }
+    }
+    fail bad("delivery $id remains unacknowledged, restart the same job to retry")
+}
+
+// Run at startup even with empty stdin. A previously accepted input always has priority.
+priv fn recover(j: Job, plan: Plan, mut s: Store, mut cp: Checkpoint)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { Fault }
+{
+    if cp.pending is .Some(b) {
+        let next = advance(j, plan, b, cp, s.monitor, s.preview, mut s.trace, mut s.window_us)?
+        commit(mut s, next)?
+        cp = move next
+    }
+    if cp.unacked {
+        let .Some(target) = j.sink else { fail bad("outbox requires a sink") }
+        let start = std.sys.Clock.now()
+        let before = s.timing.metadata_us
+        deliver(target, cp, mut s)?
+        if s.grant.is_some() {
+            s.timing.sink_us = ((std.sys.Clock.now() - start) / 1000).saturating_sub(s.timing.metadata_us - before)
+        }
+        cp.unacked = false
+        commit(mut s, cp)?
+    }
+}

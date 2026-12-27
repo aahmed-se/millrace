@@ -1,0 +1,172 @@
+namespace dashboard
+
+@derive(std.Json)
+priv struct Member { id: str, boot: str, address: str, slots: u64, seen: i64 }
+
+@derive(std.Json, Copy)
+priv struct ScaleState { goal: u64, checked: i64, hot: u64, cool: u64, changes: u64, limited: bool }
+
+@derive(std.Json)
+priv struct OperatorView { name: str, active: u64, capacity: u64, pinned: bool, changes: u64 }
+
+@derive(std.Json)
+priv struct Placement {
+    operators: Vec<OperatorView> = []
+    job: str, revision: str, language: str, window_ms: u64, owner: str, slot: u64, epoch: u64,
+    offset: u64, watermark: u64, failures: u64, reason: str, suspended: bool, pending: bool, unacked: bool,
+    queued: u64, scale: ScaleState, workers: Vec<str>
+}
+
+@derive(std.Json)
+priv struct Cluster { board_bytes: u64 = 0, board_limit: u64 = 0, group: str, time: i64, ttl: i64, nodes: Vec<Member>, jobs: Vec<Placement> }
+
+priv fn node_live(n: Member, c: Cluster) -> bool {
+    n.seen > c.time - c.ttl && n.seen <= c.time + c.ttl
+}
+
+priv fn node_row(n: Member, c: Cluster) -> str {
+    let up = node_live(n, c)
+    let status = if up { "Online" } else { "Offline" }
+    let flag = if up { "running" } else { "failed" }
+    let age = if c.time > n.seen { (c.time - n.seen).to_u64() } else { 0u64 }
+    let elapsed = if age < 1000 { "${age} ms" } else { "${age / 1000}s" }
+    let assigned = 0u64
+    let workloads = 0u64
+    for j in c.jobs {
+        if j.owner == n.id { assigned = assigned + 1 }
+        if j.workers.contains(n.address) { workloads = workloads + 1 }
+    }
+    let plural = if workloads == 1 { "" } else { "s" }
+    let bars = ""
+    for slot in 0..n.slots {
+        let active = if slot < assigned && up { "filled" } else { "" }
+        bars.push("<b class=\"$active\"></b>")
+    }
+    """
+    <div class="nodeRow">
+      <div class="nodeName"><em>${icon("worker")}</em><div><strong>${esc(n.id)}</strong><code>${esc(n.address)}</code></div></div>
+      <span class="health $flag"><i class="$flag"></i>$status</span>
+      <div class="slots"><span>$assigned / ${n.slots} slots</span><div>$bars</div></div>
+      <span>$workloads <small>reducer$plural</small></span><span>$elapsed <small>ago</small></span>
+    </div>
+    """
+}
+
+priv fn pressure(j: Placement) -> str {
+    if j.suspended { return "Paused" }
+    if j.owner.is_empty() { return if j.reason == "task retry" { "Retrying" } else { "Queued" } }
+    if j.workers.is_empty() { return "Recovering" }
+    if j.scale.limited { return "At capacity" }
+    if j.queued >= 3 { return "Backpressure" }
+    for op in j.operators {
+        if op.active > 1 { return "Scaled out" }
+    }
+    if j.scale.goal > 1 { return "Scaled out" }
+    "Steady"
+}
+
+priv fn placement(j: Placement, samples: Vec<Sample>) -> str {
+    let link = false
+    for s in samples { if s.job.job == j.job { link = true } }
+    let disabled = if link { "" } else { "disabled" }
+    let owner = if j.owner.is_empty() { "Unassigned" } else { esc(j.owner) }
+    let caption = pressure(j)
+    let flag = if j.suspended { "finished" } else if j.owner.is_empty() || j.queued >= 3 || j.workers.is_empty() { "idle" } else { "running" }
+    let span = if j.window_ms % 1000 == 0 { "${j.window_ms / 1000}s" } else { "${j.window_ms}ms" }
+    let count = j.workers.len()
+    let label = "Window instances"
+    if !j.operators.is_empty() {
+        label = "Operator instances"
+        count = 0
+        for op in j.operators { count = count + op.active }
+        if j.suspended || j.workers.is_empty() { count = 0 }
+    }
+    let scaled = changes_for(j)
+    let reason = esc(title(j.reason))
+    let phase = if j.unacked { "Awaiting ACK" } else if j.pending { "In flight" } else { "Committed" }
+    """
+    <article class="placement">
+      <div class="placeHead">
+        <button data-action="job" value="${esc(j.job)}" $disabled>${icon("job")}${esc(title(j.job))}</button>
+        <span class="lang">${esc(j.language)}</span>
+        <span class="health $flag"><i class="$flag"></i>$caption</span>
+      </div>
+      <div class="placeStats">
+        <div><label>Coordinator</label><strong>$owner</strong></div>
+        <div title="${esc(std.text.join(j.workers, ", "))}"><label>$label</label><strong>$count</strong></div>
+        <div><label>Queued batches</label><strong>${number(j.queued)}</strong></div>
+        <div><label>Tumbling window</label><strong>$span</strong></div>
+        <div><label>Watermark · ms</label><strong>${j.watermark}</strong></div>
+      </div>
+      <div class="epoch"><span>$reason · Epoch ${j.epoch}</span><span>$phase · Offset ${number(j.offset)}</span>
+        <span>${j.failures} retries · $scaled scale changes</span>
+      </div>
+    </article>
+    """
+}
+
+priv fn cluster_page(c: Cluster, sample: Snapshot) -> str {
+    let nodes = ""
+    let placements = ""
+    let online = 0u64
+    let capacity = 0u64
+    let used = 0u64
+    let backlog = 0u64
+    let changes = 0u64
+    for n in c.nodes {
+        if node_live(n, c) { online = online + 1; capacity = capacity + n.slots }
+        nodes.push(node_row(n, c))
+    }
+    for j in c.jobs {
+        if !j.workers.is_empty() { used = used + 1 }
+        backlog = backlog.saturating_add(j.queued)
+        changes = changes.saturating_add(changes_for(j))
+        placements.push(placement(j, sample.jobs))
+    }
+    if nodes.is_empty() { nodes = "<p class=\"empty\">Waiting for a Blood agent to register.</p>" }
+    if placements.is_empty() { placements = "<p class=\"empty\">Submit a pipeline to place it on the cluster.</p>" }
+    let usage = if c.board_limit == 0 { "" } else {
+        let warn = if c.board_bytes * 10 >= c.board_limit * 8 { " · Near capacity" } else { "" }
+        "<b>·</b> Control record ${number(c.board_bytes)} / ${number(c.board_limit)} bytes$warn"
+    }
+    let stale = sample.time.to_i64() - c.time > c.ttl || c.time == 0
+    let label = if stale { "Oxia unavailable · Last known state" } else { "Oxia connected" }
+    let flag = if stale { "failed" } else { "running" }
+    """
+    <div class="heading"><h1>Cluster</h1><span class="health $flag"><i class="$flag"></i>$label</span></div>
+    <div id="meta">${esc(c.group)} <b>·</b> Blood scheduler <b>·</b> ${c.ttl / 1000}s heartbeat timeout $usage</div>
+    <section class="box clusterStats metrics">
+      <div><label>Online nodes</label><strong>$online</strong><small>/ ${c.nodes.len()}</small></div>
+      <div><label>Slots in use</label><strong>$used</strong><small>/ $capacity</small></div>
+      <div><label>Queued batches</label><strong>$backlog</strong></div>
+      <div><label>Scale changes</label><strong>$changes</strong></div>
+    </section>
+    <section class="box nodes">
+      <div class="row"><h2>Nodes</h2><span>Last heartbeat</span></div>
+      $nodes
+    </section>
+    <section class="box assignments">
+      <div class="row"><h2>Pipeline placement</h2><span>Autoscaling enabled</span></div>
+      $placements
+    </section>
+    <p class="scaleHint">Automatic operators add one instance after two checks with at least three queued batches. Ten quiet checks remove one.</p>
+    """
+}
+
+priv fn cluster_link(sample: Snapshot, name: str) -> str {
+    if sample.cluster is .Some(c) {
+        for j in c.jobs {
+            if j.job == name {
+                return "<button class=\"clusterLink\" data-action=\"cluster\">${icon("worker")} ${esc(c.group)} / ${esc(j.owner)} · ${j.queued} queued · ${pressure(j)} ↗</button>"
+            }
+        }
+    }
+    ""
+}
+
+priv fn changes_for(j: Placement) -> u64 {
+    if j.operators.is_empty() { return j.scale.changes }
+    let total = 0u64
+    for op in j.operators { total = total.saturating_add(op.changes) }
+    total
+}

@@ -1,0 +1,9 @@
+{
+  "job": "measurements", "revision": "v1",
+  "metadata": "local", "window_ms": 1000, "shards": 4,
+  "workers": ["127.0.0.1:7411", "127.0.0.1:7412"],
+  "stages": [
+    {"name":"normalize","runtime":"Python","replicas":["127.0.0.1:7421"]},
+    {"name":"scale","runtime":"Python","replicas":["127.0.0.1:7422"]}
+  ]
+}

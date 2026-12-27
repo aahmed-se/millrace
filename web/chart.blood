@@ -1,0 +1,123 @@
+namespace dashboard
+
+@derive(Copy)
+priv struct Point { ts: u64, input: u64, output: u64 }
+
+priv fn millis(us: u64) -> str {
+    let tenths = us.saturating_add(50) / 100
+    "${tenths / 10}.${tenths % 10}"
+}
+
+priv fn series(req: Request, sample: Sample) -> Vec<Point> {
+    let points: Vec<Point> = []
+    let start = req.sample.time.saturating_sub(req.state.seconds * 1000)
+    for row in sample.history {
+        if row.len() != 3 || row[0] < start.to_f64() || row[0] > req.sample.time.to_f64() { continue }
+        if row[1] < 0.0 || row[2] < 0.0 || row[1] > 1.0e12 || row[2] > 1.0e12 { continue }
+        points.push(Point { ts: row[0].to_u64(), input: (row[1] + 0.5).to_u64(), output: (row[2] + 0.5).to_u64() })
+    }
+    points
+}
+
+priv fn scale(points: Vec<Point>) -> u64 {
+    let peak = 4u64
+    for p in points {
+        if p.input > peak { peak = p.input }
+        if p.output > peak { peak = p.output }
+    }
+    let unit = 1u64
+    while unit * 40 <= peak { unit = unit * 10 }
+    let step = 4 * unit
+    ((peak + step - 1) / step) * step
+}
+
+priv fn chart(req: Request, points: Vec<Point>) -> str {
+    let width = if req.width >= 180 && req.width <= 8192 { req.width } else { 700u64 }
+    let height = if req.height >= 90 && req.height <= 2048 { req.height } else { 184u64 }
+    let left = 50u64
+    let right = width - 25
+    let bottom = height - 25
+    let span = req.state.seconds * 1000
+    let start = req.sample.time.saturating_sub(span)
+    let max = scale(points)
+    let ticks = if width < 420 { 2u64 } else if width < 580 { 3u64 } else { 6u64 }
+    let svg = """
+    <svg id="chart" viewBox="0 0 $width $height" preserveAspectRatio="none" aria-label="Input and retained events per second" role="img">
+    <defs><linearGradient id="fill" x1="0" x2="0" y1="0" y2="1">
+      <stop offset="0%" stop-color="var(--accent)" stop-opacity=".28"/>
+      <stop offset="100%" stop-color="var(--accent)" stop-opacity=".01"/>
+    </linearGradient></defs>
+    """
+    for i in 0..5 {
+        let y = bottom - (bottom - 10) * i / 4
+        let value = number(max * i / 4)
+        svg.push("<path d=\"M$left $y H$right\" class=\"grid\"/><text x=\"${left - 10}\" y=\"${y + 4}\" text-anchor=\"end\">$value</text>")
+    }
+    for i in 0..(ticks + 1) {
+        let time = clock(start + span * i / ticks, req.zone)
+        let x = left + (right - left) * i / ticks
+        svg.push("<text x=\"$x\" y=\"${height - 4}\" text-anchor=\"middle\">$time</text>")
+    }
+    if points.is_empty() {
+        svg.push("<text x=\"${width / 2}\" y=\"${height / 2}\" text-anchor=\"middle\">Waiting for samples…</text>")
+    } else {
+        let hits = ""
+        let line_a = "M"
+        let line_b = "M"
+        let first_x = left
+        let x = left
+        let y1 = bottom
+        let y2 = bottom
+        for i in 0..points.len() {
+            let p = points[i]
+            x = left + (right - left) * (p.ts - start) / span
+            y1 = bottom - (bottom - 10) * p.input / max
+            y2 = bottom - (bottom - 10) * p.output / max
+            if i == 0 { first_x = x } else { line_a.push(" L"); line_b.push(" L") }
+            line_a.push("$x $y1")
+            line_b.push("$x $y2")
+            let hint = "${clock(p.ts, req.zone)} · ${number(p.input)} in/s · ${number(p.output)} out/s"
+            let hit = (right - left) * 1000 / span + 2
+            hits.push("<rect x=\"${x.saturating_sub(hit / 2)}\" y=\"0\" width=\"$hit\" height=\"$bottom\" fill=\"transparent\" data-tip=\"$hint\"/>")
+        }
+        svg.push("""
+        <path d="$line_a L$x $bottom H$first_x Z" fill="url(#fill)"/>
+        <path d="$line_a" class="series input"/><path d="$line_b" class="series output"/>
+        <circle cx="$x" cy="$y1" r="4" fill="var(--accent)"/>
+        <circle cx="$x" cy="$y2" r="4" fill="var(--mint)"/>
+        $hits
+        """)
+    }
+    svg.push("</svg>")
+    svg
+}
+
+priv fn throughput(req: Request, s: Sample) -> str {
+    let points = series(req, s)
+    let incoming = "–"
+    let passing = "–"
+    if !points.is_empty() {
+        let last = points[points.len() - 1]
+        incoming = number(last.input)
+        passing = number(last.output)
+    }
+    let elapsed = if s.elapsed_us == 0 { "–" } else { millis(s.elapsed_us) }
+    let ranges = ""
+    let choices: [u64; 3] = [60, 300, 900]
+    for n in choices {
+        let pressed = req.state.seconds == n
+        ranges.push("<button data-action=\"range\" value=\"$n\" aria-pressed=\"$pressed\">${n / 60} min</button>")
+    }
+    """
+    <section class="box chartbox">
+      <div class="row"><h2>Throughput</h2><div class="ranges" role="group" aria-label="Chart range">$ranges</div></div>
+      <div class="metrics">
+        <div><label><i class="purple"></i>Input rate</label><strong>$incoming</strong><small>events/s</small></div>
+        <div><label><i class="mint"></i>After filters</label><strong>$passing</strong><small>events/s</small></div>
+        <div><label>Events processed</label><strong>${number(s.totals.input)}</strong></div>
+        <div><label>Last batch</label><strong>$elapsed</strong><small>ms</small></div>
+      </div>
+      <div id="plot">${chart(req, points)}</div>
+    </section>
+    """
+}

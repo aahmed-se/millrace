@@ -1,0 +1,73 @@
+namespace millrace
+
+priv fn part(before: u64, after: u64, move events: Vec<Event>) -> Partition {
+    Partition { shard: 0, width: 1000, before, after, events, open: [] }
+}
+
+priv fn item(ts: u64, value: i64) -> Event { Event { key: "sku:1", ts, value } }
+
+test "a watermark closes the right-open window only after the batch" {
+    let out = reduce(part(0, 1000, [item(0, 4), item(999, -1), item(1000, 2)]))?
+    assert out.closed.len() == 1
+    assert out.open.len() == 1
+    assert out.closed[0].count == 2
+    assert out.closed[0].sum == 3
+    assert out.open[0].start == 1000
+}
+
+test "out of order is accepted until its window has closed" {
+    let out = reduce(part(1500, 2000, [item(1000, 3), item(999, 41)]))?
+    assert out.closed[0].sum == 3
+    assert out.late.len() == 1
+    assert out.late[0] == item(999, 41)
+}
+
+test "state spans barriers and empty ticks flush it" {
+    let a = reduce(part(0, 50, [item(20, 7)]))?
+    let b = part(50, 70, [item(10, -2)])
+    b.open = move a.open
+    let c = part(70, 1000, [])
+    let r = reduce(move b)?
+    c.open = move r.open
+    let done = reduce(move c)?
+    assert done.closed[0].sum == 5
+    assert done.closed[0].count == 2
+    assert done.open.is_empty()
+}
+
+test "overflow fails the transition instead of wrapping" {
+    let r = try reduce(part(0, 0, [item(0, std.i64.MAX), item(1, 1)]))
+    assert r.is_err()
+}
+
+test "FNV routes deterministically for fixed logical shards" {
+    assert shard_of("a", 4) == 0
+    assert shard_of("b", 4) == 1
+    assert shard_of("北", 1) == 0
+}
+
+test "reject gaps, time regression and malformed keys" {
+    let b = Batch { offset: 3, watermark: 10, events: [] }
+    let r = try check_batch(b, 0, 0)
+    assert r.is_err()
+    let s = try check_batch(b, 2, 20)
+    assert s.is_err()
+    let t = try validate_event(Event { key: "x\ny", ts: 1, value: 1 })
+    assert t.is_err()
+    assert !identifier("../state")
+}
+
+test "randomized split points conserve sums across restarts" (seed: u64) {
+    let first = part(0, 0, [])
+    let second = part(0, 1000, [])
+    for i in 0u64..100u64 {
+        if i < seed % 101 { first.events.push(item(i, i.to_i64())) }
+        else { second.events.push(item(i, i.to_i64())) }
+    }
+    let r = reduce(move first)?
+    second.open = move r.open
+    let done = reduce(move second)?
+    assert done.closed.len() == 1
+    assert done.closed[0].sum == 4950
+    assert done.closed[0].count == 100
+}

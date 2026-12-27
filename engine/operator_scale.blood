@@ -1,0 +1,106 @@
+namespace millrace
+
+// The descriptor is immutable. Each registered transform gets a separate
+// concurrency target. Zero pin means that the backlog controller owns it.
+@derive(std.Json, Copy)
+priv struct Level {
+    pin: u64 = 0
+    scale: ScaleState = ScaleState {}
+}
+
+@derive(std.Json)
+priv struct OperatorView {
+    name: str
+    active: u64
+    capacity: u64
+    pinned: bool
+    changes: u64
+}
+
+priv fn prepare_levels(mut a: Assignment) {
+    while a.levels.len() < a.spec.stages.len() {
+        let pin = a.spec.stages[a.levels.len()].instances
+        a.levels.push(Level { pin, scale: ScaleState { goal: if pin > 0 { pin } else { 1u64 } } })
+    }
+}
+
+priv fn operator_views(a: Assignment, available: u64) -> Vec<OperatorView> {
+    let views: Vec<OperatorView> = []
+    for i in 0..a.spec.stages.len() {
+        let stage = a.spec.stages[i]
+        let level = if i < a.levels.len() { a.levels[i] } else { Level {} }
+        views.push(OperatorView { name: stage.name.clone(), active: level.scale.goal, capacity: stage.replicas.len(),
+            pinned: level.pin > 0, changes: level.scale.changes })
+    }
+    let limit = if available < a.spec.shards { available } else { a.spec.shards }
+    views.push(OperatorView { name: "@window", active: if a.scale.goal < limit { a.scale.goal } else { limit },
+        capacity: limit, pinned: a.window_pin > 0, changes: a.scale.changes })
+    views
+}
+
+priv fn set_goal(mut state: ScaleState, pin: u64) {
+    if pin > 0 && state.goal != pin {
+        state.changes = state.changes + 1
+        state.goal = pin
+    }
+    state.hot = 0
+    state.cool = 0
+    state.limited = false
+}
+
+priv fn adjust(mut a: Assignment, name: str, count: u64, available: u64) fails { Fault } {
+    prepare_levels(mut a)
+    if name == "@window" {
+        if count > available || count > a.spec.shards { fail bad("not enough reducer nodes or logical shards") }
+        a.window_pin = count
+        set_goal(mut a.scale, count)
+        return
+    }
+    for i in 0..a.spec.stages.len() {
+        if a.spec.stages[i].name == name {
+            if count > a.spec.stages[i].replicas.len() { fail bad("not enough registered operator replicas") }
+            a.levels[i].pin = count
+            set_goal(mut a.levels[i].scale, count)
+            return
+        }
+    }
+    fail bad("unknown or non-scalable operator")
+}
+
+priv fn scale_operator(s: Store, job: str, name: str, amount: str)
+    needs { std.sys.Process, std.sys.Clock } fails { Fault }
+{
+    let count = std.num.parse_u64(amount) ?? 0
+    if count == 0 && amount != "auto" { fail bad("use a positive instance count or auto") }
+    for _ in 0..32 {
+        let r = read_board(s)?
+        let now = wall_ms()
+        let available = 0u64
+        for n in r.board.nodes { if alive(n, now) { available = available + 1 } }
+        let found = false
+        for i in 0..r.board.jobs.len() {
+            if r.board.jobs[i].spec.job == job {
+                adjust(mut r.board.jobs[i], name, count, available)?
+                found = true
+            }
+        }
+        if !found { fail bad("unknown pipeline") }
+        if save_board(s, r)? { return }
+    }
+    fail bad("operator scaling contention")
+}
+
+priv fn tune_operators(mut a: Assignment, q: u64, available: u64, now: i64) {
+    prepare_levels(mut a)
+    for i in 0..a.levels.len() {
+        let limit = a.spec.stages[i].replicas.len()
+        if a.levels[i].pin == 0 { tune(mut a.levels[i].scale, q, limit, now) }
+    }
+    let shards = a.spec.shards
+    if a.window_pin == 0 {
+        tune(mut a.scale, q, if available < shards { available } else { shards }, now)
+    } else {
+        a.scale.checked = now
+        a.scale.limited = a.window_pin > available
+    }
+}

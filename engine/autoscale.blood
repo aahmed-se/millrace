@@ -1,0 +1,69 @@
+namespace millrace
+
+// A slot owns one ordered coordinator. Additional nodes provide parallel
+// reducers. Scaling never changes logical shard IDs, offsets or window state.
+@derive(std.Json, Copy)
+priv struct ScaleState {
+    goal: u64 = 1
+    checked: i64 = 0
+    hot: u64 = 0
+    cool: u64 = 0
+    changes: u64 = 0
+    limited: bool = false
+}
+
+priv fn depth(a: Assignment) -> u64 {
+    a.tail.saturating_sub(a.offset) + (if a.unacked { 1u64 } else { 0u64 })
+}
+
+priv fn tune(mut scale: ScaleState, queued: u64, capacity: u64, now: i64) {
+    if now < scale.checked + 1000 { return }
+    scale.checked = now
+    let before = scale.goal
+    if scale.goal > capacity && capacity > 0 { scale.goal = capacity }
+    if queued >= 3 {
+        scale.hot = scale.hot + 1
+        scale.cool = 0
+        if scale.hot >= 2 && scale.goal < capacity {
+            scale.goal = scale.goal + 1
+            scale.hot = 0
+        }
+    } else {
+        scale.hot = 0
+        scale.cool = if queued <= 1 { scale.cool + 1 } else { 0u64 }
+        if scale.cool >= 10 && scale.goal > 1 {
+            scale.goal = scale.goal - 1
+            scale.cool = 0
+        }
+    }
+    scale.limited = scale.hot >= 2 && scale.goal >= capacity
+    if scale.goal != before { scale.changes = scale.changes + 1 }
+}
+
+priv fn sample_pressure(s: Store, mut b: Board, now: i64) needs { std.sys.Fs } {
+    let available = 0u64
+    for n in b.nodes { if alive(n, now) { available = available + 1 } }
+    for i in 0..b.jobs.len() {
+        if now < b.jobs[i].scale.checked + 1000 { continue }
+        let name = b.jobs[i].spec.job
+        let raw = std.sys.Fs.read_text("${s.dir}/$name/input/tail") ?? "0"
+        let tail = std.num.parse_u64(raw) ?? 0
+        if tail > b.jobs[i].tail { b.jobs[i].tail = tail }
+        if b.jobs[i].owner.is_empty() { continue }
+        let q = depth(b.jobs[i])
+        tune_operators(mut b.jobs[i], q, available, now)
+    }
+}
+
+priv fn worker_pool(nodes: Vec<Member>, a: Assignment, now: i64) -> Vec<str> {
+    let pool: Vec<str> = []
+    if !active(nodes, a, now) { return pool }
+    let start = 0u64
+    for i in 0..nodes.len() { if nodes[i].id == a.owner { start = i; break } }
+    for j in 0..nodes.len() {
+        let n = nodes[(start + j) % nodes.len()]
+        if alive(n, now) { pool.push(n.address.clone()) }
+        if pool.len() == a.scale.goal { break }
+    }
+    pool
+}

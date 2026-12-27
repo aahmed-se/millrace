@@ -1,0 +1,132 @@
+namespace millrace
+
+priv fn control(group: str, root: str) -> Store needs { std.sys.Env } fails { Fault } {
+    let client = std.sys.Env.var_non_empty("MILLRACE_OXIA_CLIENT") ?? fail bad("set MILLRACE_OXIA_CLIENT")
+    let _ = std.sys.Env.var_non_empty("OXIA_ADDR") ?? fail bad("set OXIA_ADDR")
+    if !identifier(group) { fail bad("invalid cluster name") }
+    Store { preview: std.sys.Env.var("MILLRACE_PREVIEW") == .Some("1"), monitor: true, dir: "$root/$group", client, key: "/millrace/v1/clusters/$group", version: .None }
+}
+
+priv fn submit_job(s: Store, path: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fault }
+{
+    let raw = std.sys.Fs.read_text(path) ?? fail bad("cannot read job file")
+    let job = std.json.decode<Job>(raw) ?? fail bad("invalid job descriptor")
+    job.metadata = "oxia"
+    job.workers = ["local"]
+    let _ = plan_for(job)?
+    let base = "${s.dir}/${job.job}"
+    std.sys.Fs.make_dir_all("$base/input") ?? fail bad("cannot prepare shared input")
+    std.sys.Fs.make_dir_all("$base/output") ?? fail bad("cannot prepare shared output")
+    for _ in 0..32 {
+        let r = read_board(s)?
+        for existing in r.board.jobs {
+            if existing.spec.job == job.job {
+                if std.json.encode(existing.spec) == std.json.encode(job) { return }
+                fail bad("job name already registered with another descriptor")
+            }
+        }
+        if r.board.jobs.len() >= 64 { fail bad("cluster limit of 64 pipelines") }
+        let a = Assignment { spec: job.clone() }
+        prepare_levels(mut a)
+        r.board.jobs.push(move a)
+        schedule(mut r.board, wall_ms())
+        if save_board(s, r)? { return }
+    }
+    fail bad("job submission contention")
+}
+
+priv fn suspend_job(s: Store, name: str, pause: bool)
+    needs { std.sys.Process, std.sys.Clock } fails { Fault }
+{
+    for _ in 0..32 {
+        let r = read_board(s)?
+        let found = false
+        for i in 0..r.board.jobs.len() {
+            if r.board.jobs[i].spec.job == name {
+                found = true
+                if r.board.jobs[i].suspended == pause { return }
+                r.board.jobs[i].suspended = pause
+                release_job(mut r.board.jobs[i], if pause { "paused" } else { "resumed" })
+            }
+        }
+        if !found { fail bad("unknown pipeline") }
+        schedule(mut r.board, wall_ms())
+        if save_board(s, r)? { return }
+    }
+    fail bad("pause/resume contention")
+}
+
+// Only the producer writes these files. Replaying an identical offset is safe.
+// Files become visible via durable rename, never through a partial append.
+priv fn enqueue(s: Store, name: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Fault }
+{
+    let r = read_board(s)?
+    let found = false
+    for a in r.board.jobs { if a.spec.job == name { found = true } }
+    if !identifier(name) || !found { fail bad("unknown pipeline") }
+    let base = "${s.dir}/$name/input"
+    let data = std.sys.Stdio.read_all_bytes(64 * 1024 * 1024) ?? fail bad("read at most 64 MiB per enqueue")
+    let text = data.to_str() ?? fail bad("invalid input encoding")
+    let lock = std.sys.Fs.open("$base/producer.lock", .ReadWriteCreateNoFollow) ?? fail bad("cannot open producer lock")
+    defer { let _ = try std.sys.Fs.close(move lock) }
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) ?? fail bad("another producer is active")
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let batch = std.json.decode<Batch>(line) ?? fail bad("invalid batch JSON")
+        if batch.offset == 0 || line.len() > MAX_FRAME { fail bad("invalid offset or input length") }
+        let path = "$base/${batch.offset}.json"
+        if std.sys.Fs.exists(path) ?? fail bad("cannot stat input") {
+            let old = std.sys.Fs.read_text(path) ?? fail bad("cannot read existing input")
+            let original = std.json.decode<Batch>(old) ?? fail bad("corrupt existing input")
+            if original != batch { fail bad("different input for an existing offset") }
+        } else {
+            let mark = 0u64
+            if batch.offset > 1 {
+                let last = std.sys.Fs.read_text("$base/${batch.offset - 1}.json") ?? fail bad("input offset gap")
+                let prior = std.json.decode<Batch>(last) ?? fail bad("corrupt prior input")
+                mark = prior.watermark
+            }
+            check_batch(batch, batch.offset - 1, mark)?
+            std.sys.Fs.write(path, std.bytes.of_str(line)) ?? fail bad("cannot persist input")
+        }
+        let tail = std.sys.Fs.read_text("$base/tail") ?? "0"
+        if batch.offset > (std.num.parse_u64(tail) ?? 0) {
+            std.sys.Fs.write("$base/tail", std.bytes.of_str("${batch.offset}")) ?? fail bad("cannot update source tail")
+        }
+        emit("${batch.offset}")?
+    }
+}
+
+@derive(std.Json)
+priv struct JobView {
+    operators: Vec<OperatorView>, queued: u64, scale: ScaleState, workers: Vec<str>, job: str, revision: str, language: str, window_ms: u64, owner: str, slot: u64, epoch: u64,
+    offset: u64, watermark: u64, failures: u64, reason: str, suspended: bool, pending: bool, unacked: bool
+}
+
+@derive(std.Json)
+priv struct ClusterView {
+    board_bytes: u64, board_limit: u64
+    group: str, time: i64, ttl: i64, nodes: Vec<Member>, jobs: Vec<JobView>
+}
+
+priv fn status(s: Store, group: str)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Fault }
+{
+    let r = read_board(s)?
+    let jobs: Vec<JobView> = []
+    let available = 0u64
+    let now = wall_ms()
+    for n in r.board.nodes { if alive(n, now) { available = available + 1 } }
+    for a in r.board.jobs {
+        let spec = a.spec
+        jobs.push(JobView { operators: operator_views(a, available), queued: depth(a), scale: a.scale, workers: worker_pool(r.board.nodes, a, wall_ms()), job: spec.job.clone(), revision: spec.revision.clone(), language: pipeline_language(spec),
+            window_ms: spec.window_ms, owner: a.owner.clone(), epoch: a.epoch, slot: a.slot, offset: a.offset,
+            watermark: a.watermark, reason: a.reason.clone(), failures: a.failures, suspended: a.suspended,
+            pending: a.pending, unacked: a.unacked })
+    }
+    let view = ClusterView { board_bytes: std.json.encode(r.board).len(), board_limit: MAX_BOARD,
+        group: group.clone(), time: wall_ms(), ttl: DEAD_MS, nodes: r.board.nodes.clone(), jobs }
+    emit(std.json.encode(view))?
+}
