@@ -24,8 +24,8 @@ UI_ARGS = --port "$(PORT)" --state "$(STATE)" $(if $(SOURCES),--sources "$(SOURC
           $(if $(CLUSTER),--cluster "$(CLUSTER)") $(if $(filter 1,$(PREVIEW)),--preview) \
           $(if $(filter 1,$(CONTROLS)),--controls)
 
-.PHONY: all build help blood-sdk java web-build clean
-.PHONY: quickstart demo example-blood example-python example-java examples ui dashboard cluster-dashboard
+.PHONY: all build help objects blood-sdk java web-build clean
+.PHONY: quickstart example-stateless example-kv demo example-blood example-python example-java examples ui dashboard cluster-dashboard
 .PHONY: check integration web-test docs-test test test-oxia test-cluster test-all test-latest bench
 
 all: build
@@ -33,8 +33,11 @@ all: build
 help:
 	@printf '%s\n' \
 	  'make build              Build the Blood coordinator and worker' \
+	  'make objects            Build the optional HTTP object client' \
 	  'make quickstart         Run three local batches with temporary state' \
 	  'make examples           Run the local, distributed, Blood, Python and Java examples' \
+	  'make example-stateless  Transform ordered events without a window' \
+	  'make example-kv         Resume a window from Blood KV' \
 	  'make example-blood      Run grid usage with a native Blood journal' \
 	  'make example-python     Run checkout revenue with a journal sink' \
 	  'make example-java       Run thermal alerts with a journal sink' \
@@ -50,13 +53,21 @@ help:
 	  'make clean              Remove generated files in .build only'
 
 build: $(APP)
-$(APP): $(wildcard engine/*.blood) Makefile
+$(APP): $(wildcard engine/*.blood state/*.blood) workspace.blood package.lock Makefile
 	mkdir -p .build
-	cd engine && $(BLOOD) build millrace.main --opt 2 -o ../$@
+	$(BLOOD) pkg fetch
+	$(BLOOD) build millrace.main --opt 2 -o $@
+
+objects: .build/millrace-objects
+.build/millrace-objects: $(wildcard objects/*.blood) objects/package.lock Makefile
+	mkdir -p .build
+	cd objects && $(BLOOD) pkg fetch && $(BLOOD) check && $(BLOOD) lint
+	cd objects && $(BLOOD) build millrace_objects.main --opt 2 -o ../$@
 
 blood-sdk: $(GRID)
-$(GRID): workspace.blood $(wildcard sdk/blood/*.blood examples/blood/*.blood) Makefile
+$(GRID): workspace.blood package.lock $(wildcard sdk/blood/*.blood examples/blood/*.blood) Makefile
 	mkdir -p .build
+	$(BLOOD) pkg fetch
 	$(BLOOD) build grid_usage.main --opt 2 -o $@
 
 java: $(JAVA_STAMP)
@@ -79,20 +90,35 @@ quickstart: build
 	@set -eu; d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
 	  $(APP) run examples/jobs/local.json "$$d" < examples/data/input.ndjson
 
+example-kv: build
+	@set -eu; d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
+	  head -1 examples/data/input.ndjson | $(APP) run examples/jobs/kv.json "$$d"; \
+	  tail -n +2 examples/data/input.ndjson | $(APP) run examples/jobs/kv.json "$$d"
+
 demo: build
 	$(PYTHON) examples/run.py distributed
 
-# Only native executables and the shell participate in this example.
-example-blood: build blood-sdk
+# These examples use only native executables and the shell.
+example-blood: PIPELINE = grid
+example-blood: WORKERS = local
+example-blood: FIXTURE = grid
+example-blood: DELIVERY = grid-usage/v1/1
+example-blood: EXPECT = "sum":250
+example-stateless: PIPELINE = clean
+example-stateless: WORKERS =
+example-stateless: FIXTURE = clean
+example-stateless: DELIVERY = clean-readings/v1/1
+example-stateless: EXPECT = "value":40
+example-blood example-stateless: build blood-sdk
 	@set -eu; d=$$(mktemp -d); \
-	  $(GRID) grid --journal="$$d/journal" local > "$$d/job" & pid=$$!; \
+	  $(GRID) $(PIPELINE) --journal="$$d/journal" $(WORKERS) > "$$d/job" & pid=$$!; \
 	  trap 'kill "$$pid" 2>/dev/null || :; wait "$$pid" 2>/dev/null || :; rm -rf "$$d"' EXIT; \
 	  n=0; until grep -q '^{' "$$d/job" 2>/dev/null; do \
 	    kill -0 "$$pid"; n=$$((n+1)); test "$$n" -lt 100; sleep .05; done; \
-	  $(APP) run "$$d/job" "$$d" < examples/data/grid.ndjson > "$$d/result"; \
-	  cat "$$d/result"; grep -q '"sum":250' "$$d/result"; \
-	  test "$$(cut -f1 "$$d/journal")" = grid-usage/v1/1; \
-	  cut -f2- "$$d/journal" | cmp - "$$d/result"; echo 'Acknowledged grid-usage/v1/1' >&2
+	  $(APP) run "$$d/job" "$$d" < examples/data/$(FIXTURE).ndjson > "$$d/result"; \
+	  cat "$$d/result"; grep -q '$(EXPECT)' "$$d/result"; \
+	  test "$$(cut -f1 "$$d/journal")" = $(DELIVERY); \
+	  cut -f2- "$$d/journal" | cmp - "$$d/result"; echo 'Acknowledged $(DELIVERY)' >&2
 
 example-python: build
 	$(PYTHON) examples/run.py checkout
@@ -100,7 +126,7 @@ example-python: build
 example-java: build java
 	$(PYTHON) examples/run.py thermal
 
-examples: quickstart demo example-blood example-python example-java
+examples: quickstart example-stateless example-kv demo example-blood example-python example-java
 
 ui: web-build $(if $(CLUSTER),build)
 	$(PYTHON) web/server.py $(UI_ARGS)
@@ -113,13 +139,14 @@ cluster-dashboard: build blood-sdk java web-build
 
 # Test groups
 check:
+	$(BLOOD) pkg fetch
 	$(BLOOD) check && $(BLOOD) test && $(BLOOD) lint
-	cd engine && $(BLOOD) check && $(BLOOD) test && $(BLOOD) lint
 
-integration: build blood-sdk java web-build
+integration: build blood-sdk java web-build objects
 	$(PYTHON) tests/integration.py
 	$(PYTHON) tests/connections.py
 	$(PYTHON) tests/delivery.py
+	$(PYTHON) tests/state.py
 	$(PYTHON) tests/dashboard.py
 
 web-test: web-build

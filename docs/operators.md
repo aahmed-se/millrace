@@ -1,13 +1,13 @@
 # Compose operators and name streams
 
-Choose one language per job. A pipeline runs its transforms in order, aggregates by key in a tumbling event-time window, then optionally delivers a receipt to a sink. Each operator has a stable ID. Put `.named(...)` and `.output(...)` immediately after a step to label the operator and its outgoing stream.
+Choose one language per job. A [stateless pipeline](state.md) returns the transformed events in order. A stateful pipeline aggregates them by key in a tumbling event-time window. Both support an optional sink. Each operator has a stable ID. Put `.named(...)` and `.output(...)` immediately after a step to label the operator and its outgoing stream.
 
 ## Blood
 
 [Grid usage](../examples/blood/grid.blood) converts meter pulses to watt-hours. [The native SDK](../sdk/blood/operators.blood) uses typed function values for transforms and a service for durable delivery.
 
 ```blood
-millrace_sdk.Pipeline { job: "grid-usage" }
+millrace_sdk.Pipeline.stateful("grid-usage")
     .then(.Map { name: "normalize", apply: normalize })
     .named("Clean meters").output("meters.clean")
     .then(.Filter { name: "valid-meter", keep: valid_meter })
@@ -27,7 +27,7 @@ The [checkout example](../examples/python/checkout.py) subclasses the [SDK base 
 
 ```python
 def checkout() -> Pipeline:
-    return (Pipeline("checkout-revenue")
+    return (StatefulPipeline("checkout-revenue")
             .then(Standardize("standardize")).named("Clean orders").output("orders.clean")
             .then(ValidOrder("valid-order")).named("Valid order").output("orders.valid")
             .then(ApplyDiscount("net-cents")).named("Net cents").output("orders.net")
@@ -42,7 +42,7 @@ In [SensorAlerts](../examples/java/SensorAlerts.java), each operator passes its 
 ```java
 public static Pipeline pipeline() {
     long threshold = 800;
-    return new Pipeline("thermal-alerts", "v1")
+    return new StatefulPipeline("thermal-alerts", "v1")
         .then(new ValidProbe()).named("Check probe").output("probes.valid")
         .then(new ToCelsius()).named("To Celsius").output("celsius")
         .then(new Above(threshold)).named("Above 80°C").output("alerts.hot")

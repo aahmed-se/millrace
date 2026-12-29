@@ -5,12 +5,14 @@ Run commands from the repository root. Each finite example uses a new temporary 
 | Command | Input | Source | Expected result |
 | --- | --- | --- | --- |
 | `make quickstart` | [Measurements](data/input.ndjson) | [Local job](jobs/local.json) | Offset 2 closes east at 9 and west at 2 |
+| `make example-stateless` | [Readings](data/clean.ndjson) | [Blood](blood/clean.blood), [Python](python/clean.py) or [Java](java/Clean.java) | The native example journals 40 then 20 |
+| `make example-kv` | [Measurements](data/input.ndjson) | [Blood KV job](jobs/kv.json) | The second process resumes three open windows |
 | `make demo` | [Measurements](data/input.ndjson) | [Normalize](python/normalize.py) and [scale](python/scale.py) | Offset 2 closes east at 90 and west at 30 |
 | `make example-blood` | [Meters](data/grid.ndjson) | [Grid usage](blood/grid.blood) and [journal](blood/journal.blood) | Two east meters total 250 Wh |
 | `make example-python` | [Orders](data/checkout.ndjson) | [Checkout](python/checkout.py) and [journal](python/journal.py) | Two east orders total 1,201 cents |
 | `make example-java` | [Readings](data/thermal.ndjson) | [Sensor alerts](java/SensorAlerts.java) and [journal](java/Journal.java) | Two rack1 readings total 250 tenths of a degree |
 
-Run `make examples` for all five. The native Blood example uses the shell and two compiled binaries. The [finite launcher](run.py) connects the Python and Java examples to their fixtures. The [live launcher](live.py) and [cluster launcher](cluster_demo.py) generate continuous synthetic data for the [dashboard](../docs/dashboard.md).
+Run `make examples` for all seven. See [pipeline state](../docs/state.md) to inspect a KV checkpoint or back it up. The native Blood example uses the shell and two compiled binaries. The [finite launcher](run.py) connects the Python and Java examples to their fixtures. The [live launcher](live.py) and [cluster launcher](cluster_demo.py) generate continuous synthetic data for the [dashboard](../docs/dashboard.md).
 
 Each language has one entry point for its examples. The [Blood](blood/launcher.blood), [Python](python/launcher.py) and [Java](java/Launcher.java) launchers handle ports, journals and startup. See [operator and stream names](../docs/operators.md) for how the builders label the topology.
 

@@ -1,6 +1,6 @@
 namespace millrace
 
-priv const HELP: str = "millrace agent GROUP SHARED_DIR NODE IP:PORT SLOTS | submit GROUP SHARED_DIR JOB.json | enqueue GROUP SHARED_DIR JOB | scale GROUP JOB STAGE COUNT|auto | cluster GROUP | pause GROUP JOB | resume GROUP JOB\nmillrace worker IP:PORT | run JOB.json STATE_DIR | inspect JOB.json STATE_DIR\nSet MILLRACE_OXIA_CLIENT and OXIA_ADDR together for versioned shared checkpoints."
+priv const HELP: str = "millrace agent GROUP SHARED_DIR NODE IP:PORT SLOTS | submit GROUP SHARED_DIR JOB.json | enqueue GROUP SHARED_DIR JOB | scale GROUP JOB STAGE COUNT|auto | cluster GROUP | pause GROUP JOB | resume GROUP JOB\nmillrace worker IP:PORT | run JOB.json STATE_DIR | inspect JOB.json STATE_DIR | backup JOB.json STATE_DIR | restore JOB.json STATE_DIR ID\nSet MILLRACE_OXIA_CLIENT and OXIA_ADDR together for versioned shared checkpoints."
 
 priv fn emit(text: str) needs { std.sys.Stdio } fails { Fault } {
     std.sys.Stdio.write_out("$text\n") ?? fail bad("output failed, replay the last input")
@@ -17,7 +17,7 @@ priv fn accept_batch(move b: Batch, j: Job, plan: Plan, mut s: Store, mut cp: Ch
         commit(mut s, cp)?
         recover(j, plan, mut s, mut cp)?
     } else {
-        let next = advance(j, plan, b, cp, s.monitor, s.preview, mut s.trace, mut s.window_us)?
+        let next = advance(j, plan, b, cp, mut s)?
         commit(mut s, next)?
         cp = move next
     }
@@ -37,6 +37,7 @@ priv fn process_line(line: str, j: Job, plan: Plan, mut s: Store, mut cp: Checkp
     }
     accept_batch(move b, j, plan, mut s, mut cp)?
     report(j, s, cp, "running", std.sys.Clock.now() - started)
+    periodic_backup(s, cp)
     emit(std.json.encode(cp.receipt))?
 }
 
@@ -98,7 +99,8 @@ priv fn dispatch(args: Vec<str>)
         return
     }
     if args.len() == 2 && args[0] == "worker" { serve(args[1])?; return }
-    if args.len() != 3 || (args[0] != "run" && args[0] != "inspect") { fail bad(HELP.clone()) }
+    let importing = args.len() == 4 && args[0] == "restore"
+    if !importing && (args.len() != 3 || (args[0] != "run" && args[0] != "inspect" && args[0] != "backup")) { fail bad(HELP.clone()) }
     let raw = std.sys.Fs.read_text(args[1]) ?? fail bad("cannot read job")
     let job = std.json.decode<Job>(raw) ?? fail bad("invalid job JSON")
     let plan = plan_for(job)?
@@ -108,20 +110,34 @@ priv fn dispatch(args: Vec<str>)
         fail bad("oxia metadata needs both MILLRACE_OXIA_CLIENT and OXIA_ADDR")
     }
     if job.metadata == "local" && !client.is_empty() { fail bad("local job cannot use MILLRACE_OXIA_CLIENT") }
+    let object_client = std.sys.Env.var_non_empty("MILLRACE_OBJECT_CLIENT") ?? ""
+    if object_client.is_empty() && (args[0] == "backup" || importing || (job.checkpoint_every > 0 && args[0] == "run")) {
+        fail bad("set MILLRACE_OBJECT_CLIENT for object checkpoints")
+    }
+    let cache_root = std.sys.Env.var_non_empty("MILLRACE_KV_DIR") ?? ""
     let dir = std.path.join(args[2], job.job)
     std.sys.Fs.make_dir_all(dir) ?? fail bad("cannot create job directory")
     let lock = std.sys.Fs.open("$dir/writer.lock", .ReadWriteCreateNoFollow) ?? fail bad("cannot open lock")
     defer { let _ = try std.sys.Fs.close(move lock) }
-    if client.is_empty() && args[0] == "run" {
+    if client.is_empty() && (args[0] != "inspect" || job.backend == "bloodkv") {
         std.sys.Fs.lock(lock, .ExclusiveNonBlocking) ?? fail bad("local writer already active or lock unavailable")
     }
     let monitor = std.sys.Env.var("MILLRACE_MONITOR") == .Some("1")
-    let store = Store { preview: std.sys.Env.var("MILLRACE_PREVIEW") == .Some("1"), monitor, dir, client, key: "/millrace/v1/${job.job}/head", version: .None }
+    let store = Store { object_client, cache_root, checkpoint_every: job.checkpoint_every, preview: std.sys.Env.var("MILLRACE_PREVIEW") == .Some("1"), monitor, dir, client, key: "/millrace/v1/${job.job}/head", version: .None }
     let cp = restore(mut store, plan)?
-    if args[0] == "inspect" { emit(std.json.encode(cp))?; return }
+    if importing {
+        if cp.batch.offset != 0 || cp.pending.is_some() { fail bad("restore requires empty state") }
+        import_backup(mut store, plan, args[3])?
+        emit(args[3])?
+        return
+    }
+    if args[0] == "backup" { emit(backup(store, cp)?)?; return }
+    if args[0] == "inspect" { hydrate(store, mut cp)?; emit(std.json.encode(cp))?; return }
     report(job, store, cp, "starting", 0)
     try {
+        let recovering = cp.pending.is_some() || cp.unacked
         recover(job, plan, mut store, mut cp)?
+        if recovering { periodic_backup(store, cp) }
         stream(job, plan, mut store, mut cp)?
         report(job, store, cp, "finished", 0)
     } catch {

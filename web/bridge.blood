@@ -42,6 +42,9 @@ priv struct Label { operator: str, name: str = "", stream: str = "" }
 
 @derive(std.Json)
 priv struct Job {
+    mode: str = "stateful"
+    backend: str = "memory"
+    checkpoint_every: u64 = 0
     labels: Vec<Label> = []
     job: str
     revision: str

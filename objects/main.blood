@@ -1,0 +1,93 @@
+namespace millrace_objects
+
+// A small optional immutable object adapter. A signer may mint a short-lived
+// URL per request. Never include URLs or HTTP errors containing them in logs.
+priv const LIMIT: u64 = 16_777_216
+priv struct Fault { reason: str }
+priv fn reject(move reason: str) -> Fault { Fault { reason } }
+
+priv fn endpoint(method: str, id: str) -> str needs { std.sys.Env, std.sys.Process } fails { Fault } {
+    let base = std.sys.Env.var_non_empty("MILLRACE_OBJECT_BASE") ?? ""
+    let signer = std.sys.Env.var_non_empty("MILLRACE_OBJECT_SIGNER") ?? ""
+    if std.sys.Env.var_non_empty("MILLRACE_OBJECT_TEST_PORT") is .Some(raw) {
+        let port = std.num.parse_u64(raw) ?? fail reject("invalid test port")
+        if !base.is_empty() || !signer.is_empty() || port == 0 || port > 65535 { fail reject("invalid test configuration") }
+        return "http://127.0.0.1:$port/$id"
+    }
+    if base.is_empty() == signer.is_empty() { fail reject("configure either an HTTPS base or a signer") }
+    let url = "$base/$id"
+    if !signer.is_empty() {
+        let cmd = std.sys.Command { program: signer, args: [method.clone(), id.clone()], cwd: "",
+            stdout: .Capture, stderr: .Capture, timeout_ns: 5_000_000_000 }
+        let out = std.sys.Process.run_status(cmd) ?? fail reject("cannot run object signer")
+        if out.status != .Code(0) { fail reject("object signer failed") }
+        url = out.stdout.trim().clone()
+    }
+    if !url.starts_with("https://") { fail reject("HTTPS required") }
+    move url
+}
+
+priv fn verify(data: [u8], id: str) fails { Fault } {
+    if data.len() > LIMIT || std.enc.hex_32(std.hash.blake3_derive_key("millrace state v1", data)) != id {
+        fail reject("invalid object size or digest")
+    }
+}
+
+priv fn fetch(id: str) -> Option<Vec<u8>> needs { http.Client, std.sys.Env, std.sys.Process } fails { Fault } {
+    let get = http.ClientRequest.get(endpoint("GET", id)?).with_max_response_bytes(LIMIT)
+    let resp = http.Client.execute(get) ?? fail reject("download failed")
+    if resp.status == 404 { return .None }
+    if resp.status != 200 { fail reject("download HTTP ${resp.status}") }
+    verify(resp.body.view_of(), id)?
+    .Some(move resp.body)
+}
+
+priv fn transfer(op: str, id: str, path: str)
+    needs { std.sys.Fs, http.Client, std.sys.Env, std.sys.Process } fails { Fault, std.sys.IoError }
+{
+    if op == "get" {
+        if std.sys.Fs.exists(path)? { fail reject("output file exists") }
+        let data = fetch(id)? ?? fail reject("missing object")
+        std.sys.Fs.write(path, data)?
+        return
+    }
+    let data = std.sys.Fs.read(path)?
+    verify(data.view_of(), id)?
+    // Verify existing content before reusing it in a new manifest.
+    if fetch(id)?.is_some() { return }
+    let req = http.ClientRequest.put(endpoint("PUT", id)?).with_header("If-None-Match", "*") ?? fail reject("invalid conditional header")
+    let put = req.with_bytes_body(move data).with_max_response_bytes(65536)
+    let resp = http.Client.execute(put) ?? fail reject("upload uncertain")
+    if resp.status == 412 && fetch(id)?.is_some() { return }
+    if resp.status != 200 && resp.status != 201 && resp.status != 204 { fail reject("upload HTTP ${resp.status}") }
+}
+
+priv fn run(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.tasks.Tasks, std.sys.TlsRoots, http.HostLookup, std.sys.Process }
+    fails { Fault, std.sys.IoError }
+{
+    if args.len() != 3 || (args[0] != "put" && args[0] != "get") || args[1].len() != 64 {
+        fail reject("usage: millrace-objects put|get ID FILE")
+    }
+    for c in args[1].chars() {
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { fail reject("invalid ID") }
+    }
+    let config = http.ClientReactorConfig.default()
+    if std.sys.Env.var_non_empty("MILLRACE_OBJECT_TEST_PORT").is_some() {
+        config = config.with_allow_http(true).with_allow_private_ips(true)
+    }
+    provide { http.Client.Reactor(config) } { transfer(args[0], args[1], args[2])? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        try {
+            run(std.os.args())?
+            0u8
+        } catch {
+            Fault { reason } => { std.sys.Stdio.eprintln(reason); 1u8 }
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("filesystem failure"); 1u8 }
+        }
+    }
+}

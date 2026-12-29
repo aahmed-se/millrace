@@ -1,0 +1,6 @@
+{
+  "job": "usage-kv", "revision": "v1", "metadata": "local",
+  "mode": "stateful", "backend": "bloodkv",
+  "window_ms": 1000, "shards": 4,
+  "workers": ["local"], "stages": []
+}

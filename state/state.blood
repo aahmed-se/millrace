@@ -1,0 +1,60 @@
+namespace blood_state
+
+// One writer per local directory. The keys are stable logical slots, independent
+// of worker placement. The coordinator publishes remote manifests separately.
+pub struct Page { slot: u64, data: str }
+pub struct Error { operation: str }
+pub fn digest(data: str) -> str {
+    let bytes = std.bytes.of_str(data)
+    std.enc.hex_32(std.hash.blake3_derive_key("millrace state v1", bytes.view_of()))
+}
+
+priv fn read(mut db: kv.KvDb, key: str) -> str needs { std.sys.Fs } fails { kv.Error } {
+    let k = std.bytes.of_str(key)
+    let .Some(bytes) = db.get(k.view_of())? else { return "" }
+    std.text.from_utf8_slice(bytes.view_of()) ?? fail kv.Error.Corrupt
+}
+
+priv fn selected(mut db: kv.KvDb, slots: Vec<u64>) -> Vec<Page> needs { std.sys.Fs } fails { kv.Error } {
+    let rows: Vec<Page> = []
+    for n in slots { rows.push(Page { slot: n, data: read(mut db, "s/$n")? }) }
+    move rows
+}
+
+pub fn load(dir: str, slots: Vec<u64>) -> Vec<Page> needs { std.sys.Fs } fails { Error } {
+    if slots.is_empty() { return [] }
+    let db = kv.KvDb.open(dir) ?? fail Error { operation: "open" }
+    let out = try selected(mut db, slots)
+    kv.KvDb.close(move db) ?? fail Error { operation: "close" }
+    match move out { .Ok(v) => move v, .Err(_) => fail Error { operation: "read" } }
+}
+
+pub fn head(dir: str) -> str needs { std.sys.Fs } fails { Error } {
+    let db = kv.KvDb.open(dir) ?? fail Error { operation: "open" }
+    let out = try read(mut db, "head")
+    kv.KvDb.close(move db) ?? fail Error { operation: "close" }
+    match move out { .Ok(v) => move v, .Err(_) => fail Error { operation: "head" } }
+}
+
+// An empty page deletes a slot. A missing head means this is a rebuildable
+// node cache. Standalone checkpoints commit the head and dirty slots together.
+pub fn store(dir: str, pages: Vec<Page>, manifest: str) needs { std.sys.Fs } fails { Error } {
+    if pages.is_empty() && manifest.is_empty() { return }
+    let changes = kv.WriteBatch.new()
+    if !manifest.is_empty() {
+        let bytes = std.bytes.of_str(manifest)
+        changes.put(b"head", bytes.view_of())
+    }
+    for page in pages {
+        let key = std.bytes.of_str("s/${page.slot}")
+        if page.data.is_empty() { changes.delete(key.view_of()) }
+        else {
+            let value = std.bytes.of_str(page.data)
+            changes.put(key.view_of(), value.view_of())
+        }
+    }
+    let db = kv.KvDb.open(dir) ?? fail Error { operation: "open" }
+    let result = try db.write_batch_with(changes, .Stable)
+    kv.KvDb.close(move db) ?? fail Error { operation: "close" }
+    if result.is_err() { fail Error { operation: "write batch" } }
+}

@@ -11,6 +11,8 @@ priv struct OperatorView { name: str, active: u64, capacity: u64, pinned: bool, 
 
 @derive(std.Json)
 priv struct Placement {
+    mode: str = "stateful"
+    online: bool = false
     operators: Vec<OperatorView> = []
     job: str, revision: str, language: str, window_ms: u64, owner: str, slot: u64, epoch: u64,
     offset: u64, watermark: u64, failures: u64, reason: str, suspended: bool, pending: bool, unacked: bool,
@@ -52,10 +54,15 @@ priv fn node_row(n: Member, c: Cluster) -> str {
     """
 }
 
+priv fn placement_online(j: Placement) -> bool {
+    if j.mode == "stateless" { return j.online && !j.suspended }
+    !j.workers.is_empty()
+}
+
 priv fn pressure(j: Placement) -> str {
     if j.suspended { return "Paused" }
     if j.owner.is_empty() { return if j.reason == "task retry" { "Retrying" } else { "Queued" } }
-    if j.workers.is_empty() { return "Recovering" }
+    if !placement_online(j) { return "Recovering" }
     if j.scale.limited { return "At capacity" }
     if j.queued >= 3 { return "Backpressure" }
     for op in j.operators {
@@ -71,15 +78,15 @@ priv fn placement(j: Placement, samples: Vec<Sample>) -> str {
     let disabled = if link { "" } else { "disabled" }
     let owner = if j.owner.is_empty() { "Unassigned" } else { esc(j.owner) }
     let caption = pressure(j)
-    let flag = if j.suspended { "finished" } else if j.owner.is_empty() || j.queued >= 3 || j.workers.is_empty() { "idle" } else { "running" }
-    let span = if j.window_ms % 1000 == 0 { "${j.window_ms / 1000}s" } else { "${j.window_ms}ms" }
+    let flag = if j.suspended { "finished" } else if j.owner.is_empty() || j.queued >= 3 || !placement_online(j) { "idle" } else { "running" }
+    let span = if j.mode == "stateless" { "Stateless" } else if j.window_ms % 1000 == 0 { "${j.window_ms / 1000}s" } else { "${j.window_ms}ms" }
     let count = j.workers.len()
     let label = "Window instances"
-    if !j.operators.is_empty() {
+    if j.mode == "stateless" || !j.operators.is_empty() {
         label = "Operator instances"
         count = 0
         for op in j.operators { count = count + op.active }
-        if j.suspended || j.workers.is_empty() { count = 0 }
+        if j.suspended || !placement_online(j) { count = 0 }
     }
     let scaled = changes_for(j)
     let reason = esc(title(j.reason))
@@ -95,7 +102,7 @@ priv fn placement(j: Placement, samples: Vec<Sample>) -> str {
         <div><label>Coordinator</label><strong>$owner</strong></div>
         <div title="${esc(std.text.join(j.workers, ", "))}"><label>$label</label><strong>$count</strong></div>
         <div><label>Queued batches</label><strong>${number(j.queued)}</strong></div>
-        <div><label>Tumbling window</label><strong>$span</strong></div>
+        <div><label>Processing</label><strong>$span</strong></div>
         <div><label>Watermark · ms</label><strong>${j.watermark}</strong></div>
       </div>
       <div class="epoch"><span>$reason · Epoch ${j.epoch}</span><span>$phase · Offset ${number(j.offset)}</span>
@@ -118,7 +125,7 @@ priv fn cluster_page(c: Cluster, sample: Snapshot) -> str {
         nodes.push(node_row(n, c))
     }
     for j in c.jobs {
-        if !j.workers.is_empty() { used = used + 1 }
+        if placement_online(j) { used = used + 1 }
         backlog = backlog.saturating_add(j.queued)
         changes = changes.saturating_add(changes_for(j))
         placements.push(placement(j, sample.jobs))

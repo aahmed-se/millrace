@@ -22,7 +22,7 @@ priv fn zone(e: millrace_sdk.Event) -> str {
 }
 
 priv fn grid() -> millrace_sdk.Pipeline {
-    millrace_sdk.Pipeline { job: "grid-usage" }
+    millrace_sdk.Pipeline.stateful("grid-usage")
         .then(.Map { name: "normalize", apply: normalize })
         .named("Clean meters").output("meters.clean")
         .then(.Filter { name: "valid-meter", keep: valid_meter })

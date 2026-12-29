@@ -34,13 +34,13 @@ def take_frame(conn):
         return key, json.loads(payload)
 
 
-def verify(language, env=ENV, metadata="local"):
+def verify(language, env=ENV, metadata="local", backend="memory"):
     with tempfile.TemporaryDirectory() as root, contextlib.ExitStack() as stack:
         job, (_, _, normalizer, scaler) = cluster(root, stack, language)
         job.env = env
         file = Path(root) / "sink.log"
         sink_port = port()
-        job.spec.update(metadata=metadata, job=f"delivery_{language}",
+        job.spec.update(metadata=metadata, backend=backend, job=f"delivery_{language}",
                         sink=dict(name="journal", runtime=language.title(), replicas=[f"{HOST}:{sink_port}"]))
         job.save()
         first = batch(1, 1000, ("A", 25, 4), ("a", 99, 3))

@@ -1,5 +1,5 @@
 """Region/store/discount-percent encoded in key, gross cents in value."""
-from millrace import Event, FilterOperator, KeyByOperator, MapOperator, Pipeline
+from millrace import Event, FilterOperator, KeyByOperator, MapOperator, Pipeline, StatefulPipeline
 
 
 class Standardize(MapOperator):
@@ -27,7 +27,7 @@ class ByRegion(KeyByOperator):
 
 
 def checkout() -> Pipeline:
-    return (Pipeline("checkout-revenue")
+    return (StatefulPipeline("checkout-revenue")
             .then(Standardize("standardize")).named("Clean orders").output("orders.clean")
             .then(ValidOrder("valid-order")).named("Valid order").output("orders.valid")
             .then(ApplyDiscount("net-cents")).named("Net cents").output("orders.net")

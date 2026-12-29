@@ -20,6 +20,11 @@ priv fn op_stats(s: Sample, i: u64) -> str {
         let stat = s.trace[i - 1]
         return "Last batch · ${number(stat.input)} in → ${number(stat.output)} out · ${millis(stat.elapsed_us)} ms"
     }
+    if s.job.mode == "stateless" {
+        if s.unacked { return "Awaiting sink ACK" }
+        if s.offset == 0 { return "No deliveries yet" }
+        return "Offset ${s.offset} · ${stream_stats(s, s.job.stages.len())}"
+    }
     if i == s.job.stages.len() + 1 {
         return "${s.open_count} open · ${s.last_closed} closed · ${s.last_late} late · ${millis(s.window_us)} ms"
     }
@@ -55,6 +60,7 @@ priv fn closed_rows(s: Sample, compact: bool) -> str {
 
 priv fn stream_rows(s: Sample, from: u64, compact: bool) -> str {
     if !s.preview { return "<p class=\"sampleEmpty\">Record previews are off</p>" }
+    if s.job.mode == "stateless" && from > s.job.stages.len() { return stream_rows(s, s.job.stages.len(), compact) }
     if from == 0 { return records(s.inputs, compact) }
     if from > s.job.stages.len() { return closed_rows(s, compact) }
     if from > s.trace.len() { return "<p class=\"sampleEmpty\">No sample yet</p>" }
@@ -143,7 +149,7 @@ priv fn inspector(req: Request, s: Sample, nodes: Vec<Node>, i: u64, link: bool)
         let incoming = if nodes[i - 1].stream.is_empty() { "" } else { " · ${esc(nodes[i - 1].stream)}" }
         preview.push("<div class=\"dataBlock\"><h3>Input$incoming · ${stream_stats(s, i - 1)}</h3>${stream_rows(s, i - 1, false)}</div>")
     }
-    let label = if link { "Records on this connection" } else if n.role == "sink" { "Received windows" } else { "Output" }
+    let label = if link { "Records on this connection" } else if n.role == "sink" && s.job.mode == "stateless" { "Received events" } else if n.role == "sink" { "Received windows" } else { "Output" }
     if !link && !n.stream.is_empty() { label.push(" · ${esc(n.stream)}") }
     if !link && n.role == "sink" && !nodes[i - 1].stream.is_empty() {
         label.push(" · ${esc(nodes[i - 1].stream)}")

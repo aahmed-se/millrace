@@ -4,11 +4,13 @@ priv fn launch(args: Vec<str>)
     needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, millrace_sdk.SinkOperator }
     fails { millrace_sdk.Fault }
 {
-    if args.len() >= 3 && args[0] == "grid" {
+    if (args.len() >= 3 && (args[0] == "grid" || args[0] == "grid-kv")) || (args.len() == 2 && args[0] == "clean") {
         let workers: Vec<str> = []
         for i in 2..args.len() { workers.push(args[i].clone()) }
         let host = millrace_sdk.Host { workers }
-        let plan = grid()
+        let plan = if args[0] == "clean" { clean() } else if args[0] == "grid-kv" {
+            grid().state_backend("bloodkv")
+        } else { grid() }
         let sink = args[1]
         if sink == "-" { plan.host(host)? }
         else if sink.starts_with("--journal=") && sink.len() > 10 {
@@ -32,7 +34,7 @@ priv fn launch(args: Vec<str>)
             return
         }
     }
-    fail millrace_sdk.Fault { message: "usage: grid-usage grid --journal=PATH|IP:PORT|- WORKER... | normalize|scale HOST PORT | journal HOST PORT PATH" }
+    fail millrace_sdk.Fault { message: "usage: grid-usage grid|grid-kv --journal=PATH|IP:PORT|- WORKER... | clean --journal=PATH|- | normalize|scale HOST PORT | journal HOST PORT PATH" }
 }
 
 pub fn main() -> u8 {

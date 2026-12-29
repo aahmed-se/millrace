@@ -1,12 +1,13 @@
 # Build and test Millrace
 
-Run Make from the repository root. The [engine](../engine/package.blood) and [web UI](../web/package.blood) are separate Blood packages pinned to 0.0.24. The [root workspace](../workspace.blood) contains the [native SDK](../sdk/blood/package.blood) and [grid example](../examples/blood/package.blood). The engine and native SDK have no external package dependencies.
+Run Make from the repository root. The [root workspace](../workspace.blood) contains the [engine](../engine/package.blood), [Blood KV adapter](../state/package.blood), [native SDK](../sdk/blood/package.blood) and [grid example](../examples/blood/package.blood). The [web UI](../web/package.blood) and [object client](../objects/package.blood) build separately. Use Blood 0.0.24 and allow network access for the initial locked package fetch. The engine uses the upstream pure Blood `kv` package. It needs no RocksDB installation.
 
 ## Choose a target
 
 | Target | Prerequisites |
 | --- | --- |
 | `make build`, `make quickstart`, `make blood-sdk`, `make example-blood`, `make check` | Blood 0.0.24, native toolchain, GNU Make |
+| `make example-stateless`, `make example-kv`, `make objects` | Same as `make build` |
 | `make demo`, `make example-python` | Engine prerequisites and Python 3.10+ |
 | `make example-java`, `make examples` | Also a JDK 17+ with `java` and `javac` on PATH |
 | `make web-build` | Blood, `wasm-ld` and network access for the initial locked package fetch |
@@ -32,7 +33,7 @@ make quickstart
 make example-blood
 ```
 
-`make build` produces `.build/millrace`. `make blood-sdk` compiles the native pipeline and launcher to `.build/grid-usage`. `make java` compiles the SDK and examples to `.build/java`. `make web-build` produces `.build/dashboard.wasm`. The Makefile detects Homebrew's `lld` installation. Set `WASM_LD_DIR` to the directory containing `wasm-ld` if necessary. No npm or pip install is needed.
+`make build` produces `.build/millrace`. `make objects` builds `.build/millrace-objects` for [optional object checkpoints](state.md). `make blood-sdk` compiles the native pipeline and launcher to `.build/grid-usage`. `make java` compiles the SDK and examples to `.build/java`. `make web-build` produces `.build/dashboard.wasm`. The Makefile detects Homebrew's `lld` installation. Set `WASM_LD_DIR` to the directory containing `wasm-ld` if necessary. No npm or pip install is needed.
 
 ```sh
 make examples
@@ -61,6 +62,6 @@ Make detects `../oxia/bin/oxia` and `../oxia-blood/oxia-blood`, then falls back 
 
 ## Verify a change
 
-`make check` runs Blood checks, tests and lint in the root workspace and `engine/`. `make test` adds SDK integration, idle-connection regression tests, journal recovery, dashboard rendering, documentation checks and all finite examples. `make test-all` adds real Oxia and agent failover. All network tests start isolated services on loopback.
+`make check` runs Blood checks, tests and lint in the root workspace. `make test` adds SDK integration, idle-connection regression tests, journal recovery, Blood KV restart, loopback object backup and restore, dashboard rendering, documentation checks and all finite examples. `make test-all` adds real Oxia and agent failover. All network tests start isolated services on loopback.
 
 `make test-latest` forces a rebuild of the full suite and checks for Python 3.15 and JDK 27. Set `PYTHON315` and `JAVA27_HOME` to override detection. For other supported local installations use `make test PYTHON=python3` with the desired JDK on PATH. Run [the benchmarks](benchmarks.md) separately from the test suite.

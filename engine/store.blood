@@ -2,6 +2,10 @@ namespace millrace
 
 // Oxia stores a versioned pointer. Workers never write files or talk to metadata.
 priv struct Store {
+    changes: Vec<blood_state.Page> = []
+    cache_root: str = ""
+    object_client: str = ""
+    checkpoint_every: u64 = 0
     preview: bool = false
     window_us: u64 = 0
     grant: Option<Grant> = .None
@@ -47,11 +51,23 @@ priv fn restore(mut s: Store, plan: Plan) -> Checkpoint
         file = text.as_str() ?? fail bad("invalid checkpoint name")
         if !identifier(file) || !file.starts_with("snap-") { fail bad("unsafe checkpoint name") }
     } else {
+        let has_kv = std.sys.Fs.exists(database(s)) ?? fail bad("cannot inspect Blood KV state")
         let exists = std.sys.Fs.exists("${s.dir}/latest") ?? fail bad("cannot stat checkpoint")
+        if has_kv {
+            if exists || plan.backend != "bloodkv" { fail bad("state backend changed, use fresh state") }
+            let raw = blood_state.head(database(s)) ?? fail bad("cannot read Blood KV head")
+            return decode_checkpoint(raw, plan)?
+        }
         if !exists { return empty_checkpoint(plan) }
+        if plan.backend == "bloodkv" { fail bad("state backend changed, use fresh state") }
     }
     let data = std.sys.Fs.read_text("${s.dir}/$file") ?? fail bad("cannot read checkpoint $file")
-    let cp = std.json.decode<Checkpoint>(data) ?? fail bad("corrupt checkpoint $file")
+    decode_checkpoint(data, plan)?
+}
+
+priv fn decode_checkpoint(data: str, plan: Plan) -> Checkpoint fails { Fault } {
+    let cp = std.json.decode<Checkpoint>(data) ?? fail bad("corrupt checkpoint")
+    check_state(cp)?
     if cp.plan != plan { fail bad("job semantics changed, start a new job or restore the original plan") }
     if cp.pending is .Some(input) {
         if cp.unacked || plan.sink.is_empty() { fail bad("invalid durable inbox") }
@@ -60,7 +76,7 @@ priv fn restore(mut s: Store, plan: Plan) -> Checkpoint
     if cp.unacked && (plan.sink.is_empty() || cp.batch.offset == 0) { fail bad("invalid delivery state") }
     if (cp.batch.offset == 0 && cp.pending.is_none()) || cp.batch.offset >= std.i64.MAX.to_u64() ||
        cp.batch.offset != cp.receipt.offset || cp.batch.watermark != cp.receipt.watermark ||
-       cp.open.len() != cp.receipt.open_count || cp.receipt.job != plan.job {
+       cp.receipt.job != plan.job {
         fail bad("inconsistent checkpoint")
     }
     move cp
@@ -69,7 +85,17 @@ priv fn restore(mut s: Store, plan: Plan) -> Checkpoint
 priv fn commit(mut s: Store, cp: Checkpoint)
     needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { Fault }
 {
-    let data = std.bytes.of_str(std.json.encode(cp))
+    let encoded = std.json.encode(cp)
+    if cp.plan.backend == "bloodkv" {
+        if s.client.is_empty() {
+            blood_state.store(database(s), s.changes, encoded) ?? fail bad("Blood KV commit uncertain, reopen the job")
+            s.changes.clear()
+            return
+        }
+        stage_shared(s, cp)?
+        s.changes.clear()
+    }
+    let data = std.bytes.of_str(encoded)
     if s.client.is_empty() {
         std.sys.Fs.write("${s.dir}/latest", data) ?? fail bad("cannot persist local checkpoint")
         return

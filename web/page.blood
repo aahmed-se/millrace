@@ -69,6 +69,17 @@ priv fn delivery(s: Sample) -> str {
     let ack = if s.unacked { "Awaiting sink ACK" } else if s.pending { "Input pending" }
         else if s.status == "failed" { "Processing failed" } else if !s.job.sink.is_some() { "Caller-managed" }
         else if s.offset > 0 { "Last delivery confirmed" } else { "No deliveries yet" }
+    let stats = stat("Input events", s.totals.input)
+    if s.job.mode == "stateless" {
+        stats.push(stat("Filtered events", s.totals.filtered))
+        stats.push(stat("Output events", s.totals.input.saturating_sub(s.totals.filtered)))
+    } else {
+        stats.push(stat("Open windows", s.open_count))
+        stats.push(stat("Closed windows", s.totals.closed))
+        stats.push(stat("Filtered events", s.totals.filtered))
+        stats.push(stat("Late events", s.totals.late))
+        stats.push(stat("Shard failovers", s.totals.failovers))
+    }
     let flag = if s.unacked || s.pending || s.status == "failed" { "failed" } else { "" }
     """
     <section class="box state">
@@ -78,9 +89,7 @@ priv fn delivery(s: Sample) -> str {
         <span title="Event-time watermark in milliseconds">Watermark <strong>${s.watermark} ms</strong></span>
       </div>
       <div id="details">
-        ${stat("Input events", s.totals.input)}${stat("Open windows", s.open_count)}
-        ${stat("Closed windows", s.totals.closed)}${stat("Filtered events", s.totals.filtered)}
-        ${stat("Late events", s.totals.late)}${stat("Shard failovers", s.totals.failovers)}
+        $stats
       </div>
     </section>
     """
@@ -92,9 +101,12 @@ priv fn details(req: Request, s: Sample) -> str {
     let mode = if j.sink.is_some() { "At least once" } else { "Standard output" }
     let store = if j.metadata == "oxia" { "Oxia" } else { "Local" }
     let window = if j.window_ms % 1000 == 0 { "${j.window_ms / 1000}s" } else { "${j.window_ms}ms" }
+    let backend = if j.backend == "bloodkv" { "Blood KV" } else { "Memory" }
+    let kind = if j.mode == "stateless" { "Stateless" } else { "Stateful · $backend · ${j.shards} shards · $window tumbling window" }
+    let backup = if j.checkpoint_every == 0 { "" } else { " · Backup every ${j.checkpoint_every} batches" }
     """
     <div class="heading"><h1>${esc(title(j.job))}</h1><span id="status" class="$status"><i class="$status"></i>$status</span></div>
-    <div id="meta">${esc(j.revision)} <b>·</b> $mode <b>·</b> ${j.shards} shards <b>·</b> $window tumbling window <b>·</b> $store metadata</div>
+    <div id="meta">${esc(j.revision)} <b>·</b> $mode <b>·</b> $kind <b>·</b> $store metadata$backup</div>
     ${cluster_link(req.sample, j.job)}
     ${throughput(req, s)}
     ${topology(s, req)}

@@ -34,7 +34,7 @@ Only the accepted batch is recoverable from the coordinator. A redirected input 
 
 ## Connect processes on different hosts
 
-The coordinator uses the shared [Blood TCP transport](../engine/transport.blood) built on `std.sys.Net`. It processes one stage at a time, splits each batch across the selected replicas, merges the replies in input order and fans out keyed partitions to reducers. The workers do not forward data to each other. The transport uses a fresh connection and a four-byte big-endian length per request and response. There is a three-second RPC deadline. See [wire formats and limits](design/README.md#protocol-and-limits).
+The coordinator uses the shared [Blood TCP transport](../engine/transport.blood) built on `std.sys.Net`. It processes one stage at a time, splits each batch across the selected replicas, and merges the replies in input order. Stateful jobs then fan out keyed partitions to reducers. [Stateless jobs](state.md) pass the ordered events to delivery directly. The workers do not forward data to each other. The transport uses a fresh connection and a four-byte big-endian length per request and response. There is a three-second RPC deadline. See [wire formats and limits](design/README.md#protocol-and-limits).
 
 Use an isolated network. Each command below runs in a separate terminal from the project directory. Change loopback to the appropriate private IPs on separate hosts and update the endpoints in a copy of [cluster.json](../examples/jobs/cluster.json).
 

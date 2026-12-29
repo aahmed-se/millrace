@@ -4,7 +4,9 @@ priv fn control(group: str, root: str) -> Store needs { std.sys.Env } fails { Fa
     let client = std.sys.Env.var_non_empty("MILLRACE_OXIA_CLIENT") ?? fail bad("set MILLRACE_OXIA_CLIENT")
     let _ = std.sys.Env.var_non_empty("OXIA_ADDR") ?? fail bad("set OXIA_ADDR")
     if !identifier(group) { fail bad("invalid cluster name") }
-    Store { preview: std.sys.Env.var("MILLRACE_PREVIEW") == .Some("1"), monitor: true, dir: "$root/$group", client, key: "/millrace/v1/clusters/$group", version: .None }
+    let object_client = std.sys.Env.var_non_empty("MILLRACE_OBJECT_CLIENT") ?? ""
+    let cache_root = std.sys.Env.var_non_empty("MILLRACE_KV_DIR") ?? ""
+    Store { object_client, cache_root, preview: std.sys.Env.var("MILLRACE_PREVIEW") == .Some("1"), monitor: true, dir: "$root/$group", client, key: "/millrace/v1/clusters/$group", version: .None }
 }
 
 priv fn submit_job(s: Store, path: str)
@@ -13,7 +15,7 @@ priv fn submit_job(s: Store, path: str)
     let raw = std.sys.Fs.read_text(path) ?? fail bad("cannot read job file")
     let job = std.json.decode<Job>(raw) ?? fail bad("invalid job descriptor")
     job.metadata = "oxia"
-    job.workers = ["local"]
+    if job.mode == "stateful" { job.workers = ["local"] }
     let _ = plan_for(job)?
     let base = "${s.dir}/${job.job}"
     std.sys.Fs.make_dir_all("$base/input") ?? fail bad("cannot prepare shared input")
@@ -101,6 +103,7 @@ priv fn enqueue(s: Store, name: str)
 
 @derive(std.Json)
 priv struct JobView {
+    mode: str, backend: str, online: bool
     operators: Vec<OperatorView>, queued: u64, scale: ScaleState, workers: Vec<str>, job: str, revision: str, language: str, window_ms: u64, owner: str, slot: u64, epoch: u64,
     offset: u64, watermark: u64, failures: u64, reason: str, suspended: bool, pending: bool, unacked: bool
 }
@@ -121,7 +124,7 @@ priv fn status(s: Store, group: str)
     for n in r.board.nodes { if alive(n, now) { available = available + 1 } }
     for a in r.board.jobs {
         let spec = a.spec
-        jobs.push(JobView { operators: operator_views(a, available), queued: depth(a), scale: a.scale, workers: worker_pool(r.board.nodes, a, wall_ms()), job: spec.job.clone(), revision: spec.revision.clone(), language: pipeline_language(spec),
+        jobs.push(JobView { mode: spec.mode.clone(), backend: spec.backend.clone(), online: active(r.board.nodes, a, now), operators: operator_views(a, available), queued: depth(a), scale: a.scale, workers: worker_pool(r.board.nodes, a, wall_ms()), job: spec.job.clone(), revision: spec.revision.clone(), language: pipeline_language(spec),
             window_ms: spec.window_ms, owner: a.owner.clone(), epoch: a.epoch, slot: a.slot, offset: a.offset,
             watermark: a.watermark, reason: a.reason.clone(), failures: a.failures, suspended: a.suspended,
             pending: a.pending, unacked: a.unacked })

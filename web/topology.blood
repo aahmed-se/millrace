@@ -36,9 +36,11 @@ priv fn operators(job: Job, sample: Snapshot) -> Vec<Node> {
     let nodes: Vec<Node> = [Node { role: "source", symbol: "source", name: "Input", runtime: "NDJSON",
         description: if clustered { "Ordered input queue" } else { "Ordered batches · stdin" }, key: "@input" }]
     for stage in job.stages { nodes.push(stage_node(stage)) }
-    let width = if job.window_ms % 1000 == 0 { "${job.window_ms / 1000}s" } else { "${job.window_ms}ms" }
-    nodes.push(Node { role: "window", symbol: "window", key: "@window", name: "Window", runtime: "$width · Blood",
-        description: "Tumbling sum & count · $width · ${job.shards} shards", active: job.workers.len(), limit: job.workers.len() })
+    if job.mode == "stateful" {
+        let width = if job.window_ms % 1000 == 0 { "${job.window_ms / 1000}s" } else { "${job.window_ms}ms" }
+        nodes.push(Node { role: "window", symbol: "window", key: "@window", name: "Window", runtime: "$width · Blood",
+            description: "Tumbling sum & count · $width · ${job.shards} shards", active: job.workers.len(), limit: job.workers.len() })
+    }
     nodes.push(destination(job, clustered))
     for label in job.labels {
         for i in 0..nodes.len() {
@@ -51,7 +53,7 @@ priv fn operators(job: Job, sample: Snapshot) -> Vec<Node> {
     if sample.cluster is .Some(c) {
         for j in c.jobs {
             if j.job != job.job || j.revision != job.revision { continue }
-            let online = !j.suspended && !j.workers.is_empty() && !j.owner.is_empty()
+            let online = !j.suspended && placement_online(j) && !j.owner.is_empty()
             for i in 0..nodes.len() {
                 for op in j.operators {
                     if op.name == nodes[i].key {

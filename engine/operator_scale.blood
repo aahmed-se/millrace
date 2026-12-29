@@ -32,6 +32,7 @@ priv fn operator_views(a: Assignment, available: u64) -> Vec<OperatorView> {
         views.push(OperatorView { name: stage.name.clone(), active: level.scale.goal, capacity: stage.replicas.len(),
             pinned: level.pin > 0, changes: level.scale.changes })
     }
+    if a.spec.mode == "stateless" { return move views }
     let limit = if available < a.spec.shards { available } else { a.spec.shards }
     views.push(OperatorView { name: "@window", active: if a.scale.goal < limit { a.scale.goal } else { limit },
         capacity: limit, pinned: a.window_pin > 0, changes: a.scale.changes })
@@ -50,7 +51,7 @@ priv fn set_goal(mut state: ScaleState, pin: u64) {
 
 priv fn adjust(mut a: Assignment, name: str, count: u64, available: u64) fails { Fault } {
     prepare_levels(mut a)
-    if name == "@window" {
+    if name == "@window" && a.spec.mode == "stateful" {
         if count > available || count > a.spec.shards { fail bad("not enough reducer nodes or logical shards") }
         a.window_pin = count
         set_goal(mut a.scale, count)
@@ -96,6 +97,7 @@ priv fn tune_operators(mut a: Assignment, q: u64, available: u64, now: i64) {
         let limit = a.spec.stages[i].replicas.len()
         if a.levels[i].pin == 0 { tune(mut a.levels[i].scale, q, limit, now) }
     }
+    if a.spec.mode == "stateless" { a.scale.checked = now; a.scale.goal = 0; return }
     let shards = a.spec.shards
     if a.window_pin == 0 {
         tune(mut a.scale, q, if available < shards { available } else { shards }, now)

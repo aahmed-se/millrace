@@ -26,7 +26,7 @@ Use `millrace cluster GROUP` to compare `board_bytes` with `board_limit`. The da
 
 ## Snapshot retention
 
-A cluster job with a sink creates one immutable file for the durable inbox, another for the unacknowledged receipt and a third for confirmation. Retries can leave additional unpublished files. Inputs, output receipts and journal entries also consume disk. Local standalone checkpoints replace `latest`.
+A cluster job with a sink creates one immutable file for the durable inbox, another for the unacknowledged receipt and a third for confirmation. Retries can leave additional unpublished files. Inputs, output receipts and journal entries also consume disk. Standalone memory jobs replace `latest`. Standalone Blood KV jobs keep a head and mutable logical slots inside their LSM directory. In a cluster, [Blood KV](../state.md) adds content-addressed pages to shared storage. Retain every page referenced by any checkpoint you keep. Optional remote backups have their own retention requirements.
 
 There is no automatic production garbage collector. Only the disposable demo prunes its own files. Age alone cannot establish that a snapshot is safe to delete. A reader may still hold an older head and a writer may be between file creation and publication. Monitor volume growth and provision space for retained snapshots, inputs and outputs. A future collector must preserve live heads, in-flight writers and active readers across retries and failover. Test recovery from every delivery phase before enabling reclamation.
 

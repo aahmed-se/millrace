@@ -24,6 +24,9 @@ priv layer Unconfigured: SinkOperator {
 }
 
 pub struct Pipeline {
+    mode: str = "stateful"
+    backend: str = "memory"
+    interval: u64 = 0
     job: str
     revision: str = "v1"
     stages: Vec<Operator> = []
@@ -33,6 +36,24 @@ pub struct Pipeline {
     empty_label: bool = false
     width: u64 = 1000
     shards: u64 = 4
+}
+
+pub fn Pipeline.stateless(move job: str) -> Pipeline {
+    Pipeline { job: move job, mode: "stateless", width: 0, shards: 0 }
+}
+
+pub fn Pipeline.stateful(move job: str) -> Pipeline {
+    Pipeline { job: move job }
+}
+
+pub fn Pipeline.state_backend(move p: Pipeline, move backend: str) -> Pipeline {
+    p.backend = move backend
+    move p
+}
+
+pub fn Pipeline.checkpoint_every(move p: Pipeline, batches: u64) -> Pipeline {
+    p.interval = batches
+    move p
 }
 
 pub struct Attached { plan: Pipeline, name: str, config: str }

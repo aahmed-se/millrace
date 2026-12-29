@@ -57,7 +57,7 @@ priv fn sample_pressure(s: Store, mut b: Board, now: i64) needs { std.sys.Fs } {
 
 priv fn worker_pool(nodes: Vec<Member>, a: Assignment, now: i64) -> Vec<str> {
     let pool: Vec<str> = []
-    if !active(nodes, a, now) { return pool }
+    if a.spec.mode == "stateless" || !active(nodes, a, now) { return pool }
     let start = 0u64
     for i in 0..nodes.len() { if nodes[i].id == a.owner { start = i; break } }
     for j in 0..nodes.len() {

@@ -116,3 +116,13 @@ assert.match(render({...open,action:"edge"},named).markup,/valid.orders · Filte
 assert.match(render({...open,value:"2"},named).markup,/Input · valid.orders/);
 assert.match(render({...open,value:"3"},named).markup,/Received windows · net.1s/);
 console.log("PASS stream names and display labels preserve operator IDs, scaling and source lookup");
+
+Object.assign(sample.jobs[0].job, {mode:"stateless", workers:[], shards:0, window_ms:0,
+  labels:sample.jobs[0].job.labels.slice(0,1)});
+const direct = JSON.stringify(sample);
+const sink = render({...open,value:"2"},direct).markup;
+assert.doesNotMatch(sink,/class="node window"|Tumbling sum|Received windows/);
+assert.match(sink,/Received events · valid.orders/);
+assert.match(sink,/&lt;img/);
+assert.equal(sink.match(/data-preview="line-/g).length,2);
+console.log("PASS stateless topology and direct event preview");

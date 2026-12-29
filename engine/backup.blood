@@ -1,0 +1,85 @@
+namespace millrace
+
+// The optional adapter receives paths and immutable IDs only. Credentials and
+// endpoint configuration stay outside descriptors, checkpoints and telemetry.
+priv fn exchange(s: Store, op: str, id: str, path: str) needs { std.sys.Process } fails { Fault } {
+    if !object_id(id) || s.object_client.is_empty() { fail bad("set MILLRACE_OBJECT_CLIENT and use a valid checkpoint ID") }
+    let cmd = std.sys.Command { program: s.object_client.clone(), args: [op.clone(), id.clone(), path.clone()],
+        cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 60_000_000_000 }
+    let result = std.sys.Process.run_status(cmd) ?? fail bad("object $op failed or timed out")
+    if result.status != .Code(0) { fail bad("object $op failed for $id") }
+}
+
+priv fn scratch(s: Store) -> str needs { std.sys.Random } fails { Fault } {
+    let nonce = std.sys.Random.bytes(16) ?? fail bad("cannot allocate transfer name")
+    "${s.dir}/transfer-${std.bytes.load_u64_be(nonce, 0)}-${std.bytes.load_u64_be(nonce, 8)}"
+}
+
+priv fn upload(s: Store, id: str, text: str)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { Fault }
+{
+    let file = scratch(s)?
+    std.sys.Fs.write_atomic(file, text) ?? fail bad("cannot stage backup")
+    defer { let _ = try std.sys.Fs.remove(file) }
+    exchange(s, "put", id, file)?
+}
+
+priv fn download(s: Store, id: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { Fault }
+{
+    let file = scratch(s)?
+    defer { let _ = try std.sys.Fs.remove(file) }
+    exchange(s, "get", id, file)?
+    let data = std.sys.Fs.read_text(file) ?? fail bad("cannot read downloaded object")
+    if blood_state.digest(data) != id { fail bad("downloaded object digest mismatch") }
+    move data
+}
+
+priv fn backup(s: Store, cp: Checkpoint) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { Fault }
+{
+    if cp.batch.offset == 0 && cp.pending.is_none() { fail bad("no checkpoint to export") }
+    ensure_owner(s)?
+    if !cp.refs.is_empty() {
+        let pages = read_pages(s, cp.refs, all_slots(cp))?
+        for page in pages { upload(s, cp.refs[page.slot].id, page.data)? }
+    }
+    // Publish the manifest last. No mutable remote 'latest' key races with
+    // another owner. Only Oxia can advance the live cluster head.
+    let data = std.json.encode(cp)
+    let id = blood_state.digest(data)
+    ensure_owner(s)?
+    upload(s, id, data)?
+    ensure_owner(s)?
+    std.sys.Fs.write("${s.dir}/backup-${cp.batch.offset}-$id", std.bytes.of_str(id)) ?? fail bad("cannot record backup ID")
+    move id
+}
+
+priv fn periodic_backup(s: Store, cp: Checkpoint)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+{
+    if s.checkpoint_every == 0 || cp.pending.is_some() || cp.unacked ||
+        cp.batch.offset == 0 || cp.batch.offset % s.checkpoint_every != 0 { return }
+    try {
+        let id = backup(s, cp)?
+        std.sys.Stdio.eprintln("backup ${cp.plan.job}/${cp.batch.offset} $id")
+    } catch {
+        Fault { message } => std.sys.Stdio.eprintln("backup failed at offset ${cp.batch.offset}: $message")
+    }
+}
+
+// Check every referenced object first. Commit into an empty standalone job
+// using the same atomic write path as a live batch. Never roll a live head back.
+priv fn import_backup(mut s: Store, plan: Plan, id: str)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { Fault }
+{
+    if !s.client.is_empty() { fail bad("restore into a fresh standalone state directory") }
+    let raw = download(s, id)?
+    let cp = decode_checkpoint(raw, plan)?
+    for i in all_slots(cp) {
+        let page = blood_state.Page { slot: i, data: download(s, cp.refs[i].id)? }
+        let _ = decode_page(page, cp.refs[i], plan, cp.batch.watermark)?
+        s.changes.push(move page)
+    }
+    commit(mut s, cp)?
+}

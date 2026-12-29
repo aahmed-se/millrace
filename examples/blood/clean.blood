@@ -1,0 +1,9 @@
+namespace grid_usage
+
+priv fn clean() -> millrace_sdk.Pipeline {
+    millrace_sdk.Pipeline.stateless("clean-readings")
+        .then(.Map { name: "normalize", apply: normalize })
+        .named("Clean keys").output("readings.clean")
+        .then(.Map { name: "scale", apply: watt_hours })
+        .named("Scale readings").output("readings.scaled")
+}

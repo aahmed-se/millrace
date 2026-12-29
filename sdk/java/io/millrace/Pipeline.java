@@ -13,7 +13,10 @@ import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
 /** Bind each transformation on loopback. The first stdout line is a ready-to-run job. */
-public final class Pipeline {
+public sealed class Pipeline permits StatelessPipeline, StatefulPipeline {
+    private final boolean stateless;
+    private String backend = "memory";
+    private long interval;
     private final String job, revision;
     private final LinkedHashMap<String, Operator> stages = new LinkedHashMap<>();
     private long width = 1000;
@@ -66,6 +69,12 @@ public final class Pipeline {
     }
 
     public Pipeline(String job, String revision) {
+        this(job, revision, false);
+    }
+
+    Pipeline(String job, String revision, boolean stateless) {
+        this.stateless = stateless;
+        if (stateless) { width = 0; shards = 0; }
         this.job = id(job);
         this.revision = id(revision);
     }
@@ -100,7 +109,21 @@ public final class Pipeline {
         });
     }
 
+    public Pipeline stateBackend(String name) {
+        if (stateless || !("memory".equals(name) || "bloodkv".equals(name)))
+            throw new IllegalArgumentException("choose memory or bloodkv on a stateful pipeline");
+        backend = name;
+        return this;
+    }
+
+    public Pipeline checkpointEvery(long batches) {
+        if (batches < 0) throw new IllegalArgumentException("expected a nonnegative batch interval");
+        interval = batches;
+        return this;
+    }
+
     public Pipeline window(long milliseconds, int count) {
+        if (stateless) throw new IllegalStateException("stateless pipelines have no window");
         if (target != null) throw new IllegalStateException("sink must be terminal");
         current = "@window";
         width = milliseconds;
@@ -136,6 +159,10 @@ public final class Pipeline {
             """.formatted(name, server.getLocalPort(), kind).trim();
     }
 
+    public void host() throws IOException {
+        host(stateless ? List.of() : List.of("local"));
+    }
+
     public void host(List<String> workers) throws IOException {
         host(workers, null);
     }
@@ -143,6 +170,7 @@ public final class Pipeline {
     public void host(List<String> workers, String journal) throws IOException {
         if (target != null && journal != null)
             throw new IllegalArgumentException("choose either an attached or a remote sink");
+        if (stateless && !workers.isEmpty()) throw new IllegalArgumentException("stateless pipelines have no reducers");
         String addresses = workers.stream().map(Pipeline::endpoint).collect(Collectors.joining(","));
         String sink = journal == null ? "null" :
                 "{\"name\":\"journal\",\"replicas\":[" + endpoint(journal) + "],\"runtime\":\"Java\",\"kind\":\"sink\"}";
@@ -152,8 +180,9 @@ public final class Pipeline {
             nodes.add(bind(op.name(), op.kind().label, data -> Operator.apply(data, op.name(), op)));
         }
         System.out.printf("""
-            {"job":"%s","revision":"%s","window_ms":%d,"shards":%d,"metadata":"local","stages":[%s],"workers":[%s],"sink":%s,"labels":[%s]}
-            """, job, revision, width, shards, String.join(",", nodes), addresses, sink, labelsJson());
+            {"job":"%s","revision":"%s","window_ms":%d,"shards":%d,"metadata":"local","stages":[%s],"workers":[%s],"sink":%s,"labels":[%s],"mode":"%s","backend":"%s","checkpoint_every":%d}
+            """, job, revision, width, shards, String.join(",", nodes), addresses, sink, labelsJson(),
+                    stateless ? "stateless" : "stateful", backend, interval);
         System.out.flush();
         try { new java.util.concurrent.CountDownLatch(1).await(); }
         catch (InterruptedException stop) { Thread.currentThread().interrupt(); }

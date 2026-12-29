@@ -1,13 +1,14 @@
 # Millrace
 
-A stream processor written in [Blood](https://github.com/anomalyco/blood). Write a pipeline in **Blood, Python or Java**, group records by key, and compute counts and sums in event-time windows. Run locally with one binary or distribute work across Blood agents coordinated by [oxia-blood](https://github.com/aahmed-se/oxia-blood).
+A stream processor written in [Blood](https://github.com/anomalyco/blood). Write a pipeline in **Blood, Python or Java**, then deliver transformed records in order or compute keyed counts and sums in event-time windows. Run locally with one binary or distribute work across Blood agents coordinated by [oxia-blood](https://github.com/aahmed-se/oxia-blood).
 
 ```mermaid
 flowchart LR
     input[Ordered batches] --> map[Map]
     map --> filter[Filter]
     filter --> key[Key by]
-    key --> window[Window]
+    key -->|stateful| window[Window]
+    key -->|stateless| sink
     window --> sink[Journal sink]
 ```
 
@@ -31,6 +32,8 @@ Continue with the [hands-on tutorial](docs/tutorial.md) to inspect a checkpoint,
 
 | Command | What to look for |
 | --- | --- |
+| `make example-stateless` | Send cleaned readings directly to a journal, preserving order |
+| `make example-kv` | Reopen window state in a second process using the native Blood LSM store |
 | `make demo` | Normalize and scale measurements with two Blood reducers |
 | `make example-blood` | Convert meter pulses and journal 250 Wh with the native Blood SDK |
 | `make example-python` | Validate orders, apply discounts and journal 1,201 cents for east |
@@ -40,6 +43,12 @@ Continue with the [hands-on tutorial](docs/tutorial.md) to inspect a checkpoint,
 | `make help` | List build, test and benchmark targets |
 
 The live demos serve the [dashboard](http://127.0.0.1:7431/) on loopback. They use synthetic data and disposable state. The cluster demo needs an [Oxia server executable and the Blood client](docs/build.md#optional-oxia-adapter). Stop a demo with Ctrl+C.
+
+## Choose how to keep state
+
+Use a stateless pipeline to return ordered `events` after the last transform. Stateful pipelines close keyed windows using the watermark. Existing jobs keep the memory backend and durable snapshots. Set `"backend":"bloodkv"` to persist just the changed window shards with each new checkpoint. Both modes retain delivery and replay information.
+
+The [state and recovery guide](docs/state.md) covers the three SDKs, optional object-store backups, and restoring a verified checkpoint to a new job directory.
 
 ## Name operators and streams
 

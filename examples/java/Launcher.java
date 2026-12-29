@@ -4,10 +4,11 @@ import java.util.Arrays;
 /** Single entry point for the Java examples. */
 public final class Launcher {
     public static void main(String[] args) throws Exception {
-        if (args.length < 3) throw usage();
+        if (args.length < 2) throw usage();
         switch (args[0]) {
-            case "thermal" -> {
-                var pipeline = SensorAlerts.pipeline();
+            case "thermal", "clean" -> {
+                if (args[0].equals("thermal") != (args.length > 2)) throw usage();
+                var pipeline = args[0].equals("thermal") ? SensorAlerts.pipeline() : Clean.pipeline();
                 var workers = Arrays.asList(args).subList(2, args.length);
                 String sink = args[1];
                 if (sink.startsWith("--journal=")) {
@@ -34,6 +35,6 @@ public final class Launcher {
 
     private static IllegalArgumentException usage() {
         return new IllegalArgumentException("usage: Launcher thermal --journal=PATH|IP:PORT|- WORKER... "
-                + "| normalize|scale HOST PORT | journal HOST PORT PATH");
+                + "| clean --journal=PATH|- | normalize|scale HOST PORT | journal HOST PORT PATH");
     }
 }

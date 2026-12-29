@@ -8,6 +8,10 @@ Run `make cluster-dashboard` and open [Cluster](http://127.0.0.1:7431/#@cluster)
 
 Use `make test-cluster` for a separate, destructive failure simulation confined to disposable processes and files. Override `OXIA_BIN` and `OXIA_CLIENT` to use a different server executable or compatible adapter. The scheduler itself is in Blood. Python starts and exercises the demo processes.
 
+## Placement and pipeline state
+
+Both [pipeline modes](state.md) occupy one coordinator slot. Stateless jobs scale transform replicas with no reducer pool or `@window` operator. For stateful jobs using `bloodkv`, set `MILLRACE_KV_DIR` on each agent for the node-local cache. The fenced shared checkpoint and referenced pages allow a replacement agent to recover with an empty cache. For scheduled object backups configure `MILLRACE_OBJECT_CLIENT` and its endpoint on every agent before starting the job. Keep all agents on the same version.
+
 ## Run your own cluster
 
 Use the same trusted Oxia namespace and the same shared storage on every node, producer and monitoring host. The filesystem needs durable atomic rename, coherent reads and advisory locks visible to all producers. Keep host clocks synchronized. The current transport is plaintext. Restrict it to a trusted network.

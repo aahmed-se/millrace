@@ -192,12 +192,16 @@ class _Function(Operator):
 
 class Pipeline:
     """Compile a local operator pool into a job descriptor for the Blood coordinator."""
+    mode = "stateful"
+
     def __init__(self, name: str, revision: str = "v1"):
         self.name, self.revision = _id(name), _id(revision)
         self.current = "@input"
         self.labels: dict[str, dict[str, str]] = {}
         self.steps: dict[str, Operator] = {}
-        self.width, self.shards = 1000, 4
+        self.width, self.shards = (1000, 4) if self.mode == "stateful" else (0, 0)
+        self.backend = "memory"
+        self.archive_interval = 0
         self.target: SinkOperator | None = None
 
     def then(self, *operators: Operator) -> Pipeline:
@@ -225,7 +229,22 @@ class Pipeline:
     def key_by(self, name, key):
         return self.then(_Function(name, "keyBy", lambda e: Event(key(e), e.ts, e.value)))
 
+    def state_backend(self, backend: str) -> Pipeline:
+        if self.mode != "stateful" or backend not in ("memory", "bloodkv"):
+            raise ValueError("choose memory or bloodkv on a stateful pipeline")
+        self.backend = backend
+        return self
+
+    def checkpoint_every(self, batches: int) -> Pipeline:
+        """Export a backup after every N committed batches. Zero disables exports."""
+        if type(batches) is not int or not 0 <= batches < 2**63:
+            raise ValueError("expected a nonnegative batch interval")
+        self.archive_interval = batches
+        return self
+
     def window(self, milliseconds: int, shards: int):
+        if self.mode == "stateless":
+            raise ValueError("stateless pipelines have no window")
         if self.target is not None:
             raise ValueError("sink must be terminal")
         self.current = "@window"
@@ -268,8 +287,12 @@ class Pipeline:
         threading.Thread(target=_serve, args=(name, handle, server), daemon=True).start()
         return dict(name=name, replicas=[addr], runtime="Python", kind=kind)
 
-    def host(self, workers: list[str], sink: dict | None = None):
+    def host(self, workers: list[str] | None = None, sink: dict | None = None):
         """Bind the composed operators on loopback and print a runnable job."""
+        if workers is None:
+            workers = [] if self.mode == "stateless" else ["local"]
+        if self.mode == "stateless" and workers:
+            raise ValueError("stateless pipelines have no reducers")
         if self.target is not None:
             if sink is not None:
                 raise ValueError("choose either an attached or a remote sink")
@@ -280,6 +303,17 @@ class Pipeline:
                 return _apply(data, stage, op)
             stages.append(self._bind(name, operator.kind, handle))
         print(json.dumps(dict(job=self.name, revision=self.revision, window_ms=self.width,
+                              mode=self.mode, backend=self.backend, checkpoint_every=self.archive_interval,
                               shards=self.shards, metadata="local", stages=stages,
                               workers=workers, sink=sink, labels=list(self.labels.values()))), flush=True)
         threading.Event().wait()
+
+
+class StatelessPipeline(Pipeline):
+    """Pass transformed events directly to the sink, with no window stage."""
+    mode = "stateless"
+
+
+class StatefulPipeline(Pipeline):
+    """Partition by key and run durable, event-time windows."""
+    mode = "stateful"

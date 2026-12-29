@@ -2,6 +2,7 @@ import io.millrace.FilterOperator;
 import io.millrace.KeyByOperator;
 import io.millrace.MapOperator;
 import io.millrace.Pipeline;
+import io.millrace.StatefulPipeline;
 import java.util.Locale;
 
 /** Site/device key. Convert tenths of °F to tenths of °C, then sum excess heat. */
@@ -42,7 +43,7 @@ public final class SensorAlerts {
 
     public static Pipeline pipeline() {
         long threshold = 800;
-        return new Pipeline("thermal-alerts", "v1")
+        return new StatefulPipeline("thermal-alerts", "v1")
             .then(new ValidProbe()).named("Check probe").output("probes.valid")
             .then(new ToCelsius()).named("To Celsius").output("celsius")
             .then(new Above(threshold)).named("Above 80°C").output("alerts.hot")

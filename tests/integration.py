@@ -19,7 +19,9 @@ from launchers import launcher
 BIN = ROOT / ".build/millrace"
 HOST = "127.0.0.1"
 ENV = {k: v for k, v in os.environ.items() if k not in (
-    "OXIA_ADDR", "OXIA_NAMESPACE", "OXIA_LEADERS", "MILLRACE_OXIA_CLIENT")}
+    "OXIA_ADDR", "OXIA_NAMESPACE", "OXIA_LEADERS", "MILLRACE_OXIA_CLIENT",
+    "MILLRACE_OBJECT_BASE", "MILLRACE_OBJECT_SIGNER", "MILLRACE_OBJECT_TEST_PORT",
+    "MILLRACE_OBJECT_CLIENT", "MILLRACE_KV_DIR")}
 ENV.update(PYTHONPATH=str(ROOT / "sdk/python"), PYTHONDONTWRITEBYTECODE="1")
 
 

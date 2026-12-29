@@ -34,7 +34,7 @@ def wait_for(test, timeout=24):
 def run(tmp, stack):
     root = Path(tmp)
     n = port()
-    env = dict(ENV, MILLRACE_PREVIEW="1", OXIA_ADDR=f"{HOST}:{n}", OXIA_NAMESPACE="default", OXIA_LEADERS="",
+    env = dict(ENV, MILLRACE_KV_DIR=tmp + "/node-cache", MILLRACE_PREVIEW="1", OXIA_ADDR=f"{HOST}:{n}", OXIA_NAMESPACE="default", OXIA_LEADERS="",
                MILLRACE_OXIA_CLIENT=os.environ["OXIA_BLOOD"])
     stack.enter_context(service([os.environ["OXIA_BIN"], "standalone", "--public-addr", env["OXIA_ADDR"],
         "--metrics-addr", f"{HOST}:0", "--data-dir", tmp + "/db", "--wal-dir", tmp + "/wal",
@@ -76,6 +76,8 @@ def run(tmp, stack):
     for name in ("one", "two"):
         spec = json.loads((ROOT / "examples/jobs/local.json").read_text())
         spec["job"] = name
+        if name == "one":
+            spec["backend"] = "bloodkv"
         if name == "two":
             spec["stages"] = [dict(name="slow",runtime="Python",replicas=[f"{HOST}:{slow}"])]
         path = root / (name + ".json")
@@ -96,11 +98,14 @@ def run(tmp, stack):
     cmd("enqueue","test",root,"one",data=rows([batch(1,500,("sku",10,42))]),error="different input")
     assert receipt("one", 1)["open_count"] == 1
     print("PASS queue, slots, boot identity, spread, replay and input conflict", flush=True)
+    assert list((root / "test/one").glob("page-*"))
+    assert list((root / "node-cache").glob("*-alpha"))
     a.kill()
     a.wait()
     put("one", batch(2, 1000, ("sku", 950, 25)))
     assert receipt("one", 2)["closed"] == [dict(key="sku",start=0,end=1000,count=2,sum=42)]
     assert jobs()[0]["owner"] == "beta" and jobs()[0]["epoch"] == 2
+    assert list((root / "node-cache").glob("*-beta"))
     monitor = Monitor(root, "test", env)
     def recovered():
         monitor.sample()
@@ -108,7 +113,7 @@ def run(tmp, stack):
         return (body["cluster"]["jobs"][0]["owner"] == "beta"
                 and any(s["job"]["job"] == "one" and s["offset"] == 2 for s in body["jobs"]))
     wait_for(recovered)
-    print("PASS node death, automatic reassignment and window recovery", flush=True)
+    print("PASS node death, automatic reassignment and cold Blood KV recovery", flush=True)
     c = start("gamma", 2)
     wait_for(lambda: jobs()[1]["owner"] == "gamma")
     cmd("pause","test","two")
@@ -249,6 +254,20 @@ def run(tmp, stack):
     sample = wait_for(lambda: snapshot(3))
     assert sample["window_offset"] == 2 and sample["windows"] and sample["last_closed"] == 0
     print("PASS operator scaling, ordered merge, protected controls and bounded live previews", flush=True)
+
+    cmd("pause", "test", "parallel")
+    spec.update(job="direct", mode="stateless", window_ms=0, shards=0, workers=[])
+    path.write_text(json.dumps(spec))
+    cmd("submit", "test", root, path)
+    cmd("scale", "test", "direct", "@window", "1", error="non-scalable")
+    cmd("scale", "test", "direct", "fan", "3")
+    put("direct", batch(1, 1000, *[("k", 10, i) for i in range(9)]))
+    result = receipt("direct", 1)
+    assert [e["value"] for e in result["events"]] == [0, 2, 4, 6, 8]
+    direct = jobs()[-1]
+    assert direct["online"] and direct["mode"] == "stateless" and not direct["workers"]
+    assert [op["name"] for op in direct["operators"]] == ["fan"]
+    print("PASS stateless cluster scheduling, ordered fan-out and no window operator", flush=True)
 
 
 if __name__ == "__main__":

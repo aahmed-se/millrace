@@ -81,7 +81,7 @@ priv fn report(j: Job, s: Store, cp: Checkpoint, status: str, elapsed: u64)
         last_input: cp.batch.events.len(), last_closed: cp.receipt.closed.len(), last_late: cp.receipt.late.len(),
         window_us: s.window_us, job: j.clone(), status: status.clone(), elapsed_us: elapsed / 1000,
         updated_ms: std.sys.Clock.wall().ns / 1000000, offset: cp.batch.offset,
-        watermark: cp.batch.watermark, open_count: cp.open.len(), totals: cp.totals,
+        watermark: cp.batch.watermark, open_count: cp.receipt.open_count, totals: cp.totals,
         pending: cp.pending.is_some(), unacked: cp.unacked }
     let bytes = std.json.encode(sample)
     let file = if s.grant is .Some(g) { "monitor-${g.epoch}.json" } else { "monitor.json" }

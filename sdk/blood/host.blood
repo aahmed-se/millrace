@@ -18,6 +18,9 @@ pub struct Label { operator: str, name: str = "", stream: str = "" }
 
 @derive(std.Json)
 priv struct Job {
+    mode: str
+    backend: str
+    checkpoint_every: u64
     labels: Vec<Label> = []
     job: str
     revision: str
@@ -54,14 +57,27 @@ priv fn check_labels(labels: Vec<Label>, names: Vec<str>, has_sink: bool) fails 
 }
 
 priv fn descriptor(p: Pipeline, options: Host, addr: str, name: str, remote: str) -> Job fails { Fault } {
-    if !valid_id(p.job) || !valid_id(p.revision) || p.width == 0 || p.width > 31536000000 ||
-        p.shards == 0 || p.shards > 64 || p.stages.len() > 16 { fail bad("invalid pipeline settings") }
-    if options.workers.is_empty() || options.workers.len() > 32 { fail bad("invalid worker count") }
+    let direct = p.mode == "stateless"
+    if !valid_id(p.job) || !valid_id(p.revision) || p.width > 31536000000 || p.shards > 64 ||
+        p.stages.len() > 16 || (p.mode != "stateful" && !direct) ||
+        (p.backend != "memory" && p.backend != "bloodkv") { fail bad("invalid pipeline settings") }
+    if direct {
+        if p.width != 0 || p.shards != 0 || p.backend != "memory" || p.current == "@window" {
+            fail bad("stateless pipelines have no window or KV state")
+        }
+        for label in p.labels { if label.operator == "@window" { fail bad("stateless pipeline has no window") } }
+        if !options.workers.is_empty() && !(options.workers.len() == 1 && options.workers[0] == "local") {
+            fail bad("stateless pipelines have no reducers")
+        }
+    } else if p.width == 0 || p.shards == 0 || options.workers.is_empty() || options.workers.len() > 32 {
+        fail bad("invalid window, shard or worker count")
+    }
     for worker in options.workers {
         if worker != "local" { let _ = std.sys.SocketAddr.parse(worker) ?? fail bad("invalid reducer IP:port") }
     }
-    let job = Job { job: p.job.clone(), revision: p.revision.clone(), window_ms: p.width,
-        shards: p.shards, workers: options.workers.clone() }
+    let job = Job { mode: p.mode.clone(), backend: p.backend.clone(), checkpoint_every: p.interval,
+        job: p.job.clone(), revision: p.revision.clone(), window_ms: p.width,
+        shards: p.shards, workers: if direct { [] } else { options.workers.clone() } }
     let names: Vec<str> = []
     for op in p.stages {
         let key = op_name(op)

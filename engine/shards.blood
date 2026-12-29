@@ -1,0 +1,114 @@
+namespace millrace
+
+// KV stores the current working set by logical slot. In cluster mode only the
+// immutable, content-addressed pages referenced by the fenced head are authoritative.
+priv fn database(s: Store) -> str {
+    if s.client.is_empty() { return "${s.dir}/kv" }
+    let owner = if s.grant is .Some(g) { g.owner.clone() } else { "standalone" }
+    if s.cache_root.is_empty() { return "${s.dir}/cache-$owner" }
+    let key = blood_state.digest(s.dir)
+    "${s.cache_root}/$key-$owner"
+}
+
+priv fn object_id(name: str) -> bool {
+    if name.len() != 64 { return false }
+    for c in name.chars() {
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false }
+    }
+    true
+}
+
+priv fn describe_page(data: str, rows: Vec<Window>) -> ShardRef {
+    if rows.is_empty() { return ShardRef {} }
+    let deadline = rows[0].end
+    for w in rows { if w.end < deadline { deadline = w.end } }
+    ShardRef { id: blood_state.digest(data), count: rows.len(), deadline }
+}
+
+priv fn decode_page(page: blood_state.Page, r: ShardRef, plan: Plan, watermark: u64) -> Vec<Window> fails { Fault } {
+    if blood_state.digest(page.data) != r.id { fail bad("shard digest mismatch") }
+    let rows = std.json.decode<Vec<Window>>(page.data) ?? fail bad("corrupt window shard")
+    if rows.len() != r.count || rows.is_empty() || rows.len() > MAX_EVENTS { fail bad("invalid shard count") }
+    let min_end = rows[0].end
+    let seen = Set.new<str>()
+    for w in rows {
+        if w.end < min_end { min_end = w.end }
+        if w.start > MAX_TIME || w.start % plan.window_ms != 0 || w.end != w.start + plan.window_ms ||
+            w.end <= watermark || w.count == 0 || shard_of(w.key, plan.shards) != page.slot {
+            fail bad("invalid stored window")
+        }
+        validate_event(Event { key: w.key.clone(), ts: w.start, value: w.sum })?
+        if !seen.insert("${w.start}:${w.key}") { fail bad("duplicate stored window") }
+    }
+    if r.deadline != min_end { fail bad("invalid shard deadline") }
+    move rows
+}
+
+priv fn read_pages(s: Store, refs: Vec<ShardRef>, slots: Vec<u64>) -> Vec<blood_state.Page>
+    needs { std.sys.Fs } fails { Fault }
+{
+    let pages = blood_state.load(database(s), slots) ?? fail bad("cannot read Blood KV state")
+    let repaired: Vec<blood_state.Page> = []
+    for i in 0..pages.len() {
+        let slot = pages[i].slot
+        let id = refs[slot].id
+        if blood_state.digest(pages[i].data) == id { continue }
+        if s.client.is_empty() { fail bad("missing or corrupt Blood KV shard $slot") }
+        let raw = std.sys.Fs.read_text("${s.dir}/page-$id") ?? fail bad("cannot recover shared shard $slot")
+        if blood_state.digest(raw) != id { fail bad("corrupt shared shard $slot") }
+        pages[i].data = move raw
+        repaired.push(pages[i].clone())
+    }
+    blood_state.store(database(s), repaired, "") ?? fail bad("cannot warm Blood KV cache")
+    move pages
+}
+
+priv fn all_slots(cp: Checkpoint) -> Vec<u64> {
+    let slots: Vec<u64> = []
+    for i in 0..cp.refs.len() { if cp.refs[i].count > 0 { slots.push(i) } }
+    move slots
+}
+
+priv fn hydrate(s: Store, mut cp: Checkpoint) needs { std.sys.Fs } fails { Fault } {
+    if cp.refs.is_empty() { return }
+    let pages = read_pages(s, cp.refs, all_slots(cp))?
+    for page in pages {
+        let rows = decode_page(page, cp.refs[page.slot], cp.plan, cp.batch.watermark)?
+        for w in move rows { cp.open.push(move w) }
+    }
+}
+
+priv fn check_state(cp: Checkpoint) fails { Fault } {
+    if cp.plan.backend == "bloodkv" {
+        if !cp.open.is_empty() || (cp.refs.len() != cp.plan.shards && !(cp.batch.offset == 0 && cp.refs.is_empty())) {
+            fail bad("invalid shard manifest")
+        }
+        let n = 0u64
+        for r in cp.refs {
+            if r.count == 0 {
+                if !r.id.is_empty() || r.deadline != 0 { fail bad("invalid empty shard") }
+            } else if !object_id(r.id) || r.count > MAX_EVENTS || r.deadline <= cp.batch.watermark {
+                fail bad("invalid shard reference")
+            }
+            n = n + r.count
+        }
+        if n != cp.receipt.open_count || n > MAX_OPEN { fail bad("invalid manifest count") }
+    } else if !cp.refs.is_empty() || cp.open.len() != cp.receipt.open_count {
+        fail bad("inconsistent checkpoint")
+    }
+    if cp.plan.mode == "stateless" {
+        if !cp.open.is_empty() || !cp.receipt.closed.is_empty() || !cp.receipt.late.is_empty() ||
+           cp.receipt.events.len() + cp.receipt.filtered != cp.batch.events.len() {
+            fail bad("invalid stateless receipt")
+        }
+    } else if !cp.receipt.events.is_empty() { fail bad("invalid window receipt") }
+}
+
+priv fn stage_shared(s: Store, cp: Checkpoint) needs { std.sys.Fs } fails { Fault } {
+    for page in s.changes {
+        if page.data.is_empty() { continue }
+        let id = cp.refs[page.slot].id
+        std.sys.Fs.write("${s.dir}/page-$id", std.bytes.of_str(page.data)) ?? fail bad("cannot persist shared shard")
+    }
+    blood_state.store(database(s), s.changes, "") ?? fail bad("cannot update Blood KV cache")
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "blood_state"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [Dep { name: "kv", source: .Blood, caps: [.Fs] }]
+}

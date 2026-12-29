@@ -26,13 +26,16 @@ priv struct Label { operator: str, name: str = "", stream: str = "" }
 
 @derive(std.Json)
 priv struct Job {
+    mode: str = "stateful"
+    backend: str = "memory"
+    checkpoint_every: u64 = 0
     labels: Vec<Label> = []
     job: str
     revision: str
-    window_ms: u64
-    shards: u64
+    window_ms: u64 = 0
+    shards: u64 = 0
     metadata: str
-    workers: Vec<str>
+    workers: Vec<str> = []
     stages: Vec<Stage>
     sink: Option<Stage> = .None
 }
@@ -40,6 +43,8 @@ priv struct Job {
 // Addresses can change during recovery. State semantics cannot.
 @derive(std.Json, Eq)
 priv struct Plan {
+    mode: str = "stateful"
+    backend: str = "memory"
     format: u64
     job: str
     revision: str
@@ -51,6 +56,7 @@ priv struct Plan {
 
 @derive(std.Json)
 priv struct Receipt {
+    events: Vec<Event> = []
     job: str
     offset: u64
     watermark: u64
@@ -63,7 +69,11 @@ priv struct Receipt {
 }
 
 @derive(std.Json)
+priv struct ShardRef { id: str = "", count: u64 = 0, deadline: u64 = 0 }
+
+@derive(std.Json)
 priv struct Checkpoint {
+    refs: Vec<ShardRef> = []
     plan: Plan
     batch: Batch
     open: Vec<Window>
@@ -128,12 +138,21 @@ priv fn check_labels(labels: Vec<Label>, names: Vec<str>, has_sink: bool) fails 
 }
 
 priv fn plan_for(j: Job) -> Plan fails { Fault } {
-    if !identifier(j.job) || !identifier(j.revision) || j.shards == 0 || j.shards > 64 ||
-       j.window_ms == 0 || j.window_ms > 31_536_000_000 || j.stages.len() > 16 {
+    if j.mode != "stateful" && j.mode != "stateless" { fail bad("invalid pipeline mode") }
+    if j.backend != "memory" && j.backend != "bloodkv" { fail bad("invalid state backend") }
+    if j.mode == "stateless" {
+        if j.backend != "memory" || j.shards != 0 || j.window_ms != 0 || !j.workers.is_empty() {
+            fail bad("stateless pipelines have no windows, reducers or KV state")
+        }
+        for label in j.labels { if label.operator == "@window" { fail bad("stateless pipeline has no window") } }
+    }
+    if !identifier(j.job) || !identifier(j.revision) || j.shards > 64 ||
+       (j.mode == "stateful" && (j.shards == 0 || j.window_ms == 0)) ||
+       j.window_ms > 31_536_000_000 || j.stages.len() > 16 {
         fail bad("invalid job, revision, window, shard count or number of stages")
     }
     if j.metadata != "local" && j.metadata != "oxia" { fail bad("metadata must be local or oxia") }
-    validate_pool(j.workers, true)?
+    if j.mode == "stateful" { validate_pool(j.workers, true)? }
     let language = pipeline_language(j)
     if (!j.stages.is_empty() || j.sink.is_some()) && language != "Python" && language != "Java" && language != "Blood" {
         fail bad("declare runtime Blood, Python or Java on every external operator")
@@ -159,7 +178,7 @@ priv fn plan_for(j: Job) -> Plan fails { Fault } {
         sink = target.name.clone()
     }
     check_labels(j.labels, names, j.sink.is_some())?
-    Plan { format: 1, sink,  job: j.job.clone(), revision: j.revision.clone(), window_ms: j.window_ms, shards: j.shards, stages: names }
+    Plan { mode: j.mode.clone(), backend: j.backend.clone(), format: 1, sink, job: j.job.clone(), revision: j.revision.clone(), window_ms: j.window_ms, shards: j.shards, stages: names }
 }
 
 priv fn check_batch(b: Batch, last: u64, before: u64) fails { Fault } {

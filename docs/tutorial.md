@@ -18,6 +18,8 @@ Open [the input](../examples/data/input.ndjson) and compare each line with its r
 
 The engine processes a batch against the previous watermark and then advances time. The interval [0, 1000) includes 0 and excludes 1000. Finishing the input stream leaves any remaining open windows intact.
 
+Run `make example-stateless` to see a pipeline that delivers its transformed records directly. Try `make example-kv` for the same three batches as the quickstart with a restart after the first batch. The [state guide](state.md) explains how to restore a backup.
+
 ## 2. Keep state across a restart
 
 Build the engine, create an isolated directory and run only the first two lines. Keep the same shell for the rest of this exercise.

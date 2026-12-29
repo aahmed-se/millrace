@@ -1,6 +1,6 @@
 Package {
     name: "millrace"
     version: "0.1.0"
-    toolchain: "0.0.24"
+    deps: [Dep { name: "blood_state", source: .Path { path: "../state" }, caps: [.Fs] }]
     entry: "millrace.main"
 }

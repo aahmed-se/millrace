@@ -30,15 +30,18 @@ priv fn execute(p: Partition, workers: Vec<str>) -> Partial
 }
 
 // A barrier covers all stages and shards. No externally visible state changes in this function.
-priv fn advance(job: Job, plan: Plan, batch: Batch, prior: Checkpoint, monitor: bool, preview: bool, mut trace: Vec<StageStat>, mut window_us: u64) -> Checkpoint
-    needs { std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { Fault }
+priv fn advance(job: Job, plan: Plan, batch: Batch, prior: Checkpoint, mut s: Store) -> Checkpoint
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { Fault }
 {
     check_batch(batch, prior.batch.offset, prior.batch.watermark)?
     let events = batch.events.clone()
-    trace.clear()
+    let monitor = s.monitor
+    s.trace.clear()
+    s.window_us = 0
+    s.changes.clear()
     for stage in job.stages {
         if events.is_empty() {
-            if monitor { trace.push(StageStat { input: 0, output: 0, elapsed_us: 0 }) }
+            if monitor { s.trace.push(StageStat { input: 0, output: 0, elapsed_us: 0 }) }
             continue
         }
         let input = events.len()
@@ -46,12 +49,23 @@ priv fn advance(job: Job, plan: Plan, batch: Batch, prior: Checkpoint, monitor: 
         let output = transform(stage, events, batch.offset)?
         events = move output.events
         if monitor {
-            trace.push(StageStat { input, output: events.len(), instances: move output.stats,
-                rows: preview_rows(events, preview), elapsed_us: (std.sys.Clock.now() - begin) / 1000 })
+            s.trace.push(StageStat { input, output: events.len(), instances: move output.stats,
+                rows: preview_rows(events, s.preview), elapsed_us: (std.sys.Clock.now() - begin) / 1000 })
         }
     }
     let window_start = if monitor { std.sys.Clock.now() } else { 0u64 }
     let filtered = batch.events.len() - events.len()
+    if job.mode == "stateless" {
+        let totals = prior.totals
+        totals.input = totals.input.saturating_add(batch.events.len())
+        totals.filtered = totals.filtered.saturating_add(filtered)
+        let receipt = Receipt { job: job.job.clone(), offset: batch.offset, watermark: batch.watermark,
+            input: batch.events.len(), filtered, events: move events, closed: [], late: [], open_count: 0 }
+        if job.sink.is_some() && std.json.encode(receipt).len() + 256 > MAX_FRAME {
+            fail bad("event receipt exceeds sink frame limit")
+        }
+        return Checkpoint { plan: plan.clone(), batch: batch.clone(), open: [], receipt, totals, unacked: job.sink.is_some() }
+    }
     let parts: Vec<Partition> = []
     for shard in 0..job.shards {
         parts.push(Partition { shard, width: job.window_ms, before: prior.batch.watermark,
@@ -65,6 +79,21 @@ priv fn advance(job: Job, plan: Plan, batch: Batch, prior: Checkpoint, monitor: 
         let id = shard_of(e.key, job.shards)
         parts[id].events.push(move e)
     }
+    // A watermark can make a shard due even when it received no rows.
+    let disk = job.backend == "bloodkv"
+    let refs = prior.refs.clone()
+    let selected: Vec<u64> = []
+    if disk {
+        if refs.is_empty() { refs = Vec.filled<ShardRef>(job.shards, ShardRef {}) }
+        for i in 0..job.shards {
+            let r = refs[i]
+            if r.count > 0 && (!parts[i].events.is_empty() || r.deadline <= batch.watermark) { selected.push(i) }
+        }
+        let loaded = read_pages(s, refs, selected)?
+        for page in move loaded {
+            parts[page.slot].open = decode_page(page, refs[page.slot], plan, prior.batch.watermark)?
+        }
+    }
     let results = std.tasks.par_map(parts.view_of(), { p => try execute(p, job.workers) })
     let open: Vec<Window> = []
     let closed: Vec<Window> = []
@@ -76,14 +105,28 @@ priv fn advance(job: Job, plan: Plan, batch: Batch, prior: Checkpoint, monitor: 
             .Err(err) => fail err
             .Ok(r) => {
                 failovers = failovers + r.failovers
-                for w in move r.open { open.push(move w) }
+                if disk {
+                    let id = r.shard
+                    if !parts[id].events.is_empty() || !parts[id].open.is_empty() {
+                        let data = if r.open.is_empty() { "" } else { std.json.encode(r.open) }
+                        let page = describe_page(data, r.open)
+                        if page.id != refs[id].id {
+                            s.changes.push(blood_state.Page { slot: id, data })
+                        }
+                        refs[id] = move page
+                    }
+                } else {
+                    for w in move r.open { open.push(move w) }
+                }
                 for w in move r.closed { closed.push(move w) }
                 for e in move r.late { late.push(move e) }
             }
         }
     }
-    if open.len() > MAX_OPEN { fail bad("more than 32768 open windows, advance the watermark or reduce cardinality") }
-    if monitor { window_us = (std.sys.Clock.now() - window_start) / 1000 }
+    let open_count = open.len()
+    for r in refs { open_count = open_count + r.count }
+    if open_count > MAX_OPEN { fail bad("more than 32768 open windows, advance the watermark or reduce cardinality") }
+    if monitor { s.window_us = (std.sys.Clock.now() - window_start) / 1000 }
     let totals = Totals {
         input: prior.totals.input.saturating_add(batch.events.len()),
         filtered: prior.totals.filtered.saturating_add(filtered),
@@ -92,6 +135,6 @@ priv fn advance(job: Job, plan: Plan, batch: Batch, prior: Checkpoint, monitor: 
         failovers: prior.totals.failovers.saturating_add(failovers),
     }
     let receipt = Receipt { failovers, job: job.job.clone(), offset: batch.offset, watermark: batch.watermark,
-        input: batch.events.len(), filtered, late, closed, open_count: open.len() }
-    Checkpoint { totals, plan: plan.clone(), batch: batch.clone(), open, receipt, unacked: job.sink.is_some() }
+        input: batch.events.len(), filtered, late, closed, open_count }
+    Checkpoint { refs, totals, plan: plan.clone(), batch: batch.clone(), open, receipt, unacked: job.sink.is_some() }
 }

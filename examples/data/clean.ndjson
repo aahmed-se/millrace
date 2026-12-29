@@ -1,0 +1,1 @@
+{"offset":1,"watermark":900,"events":[{"key":" First ","ts":300,"value":4},{"key":"discard","ts":200,"value":-1},{"key":"NEXT","ts":40,"value":2}]}

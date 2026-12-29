@@ -28,6 +28,7 @@ priv fn run_one(mut s: Store, job: Job)
     needs { std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { Fault }
 {
+    if job.checkpoint_every > 0 && s.object_client.is_empty() { fail bad("set MILLRACE_OBJECT_CLIENT on backup agents") }
     let plan = plan_for(job)?
     let cp = restore(mut s, plan)?
     let started = std.sys.Clock.now()
@@ -35,6 +36,7 @@ priv fn run_one(mut s: Store, job: Job)
         recover(job, plan, mut s, mut cp)?
         receipt_file(s, cp)?
         report(job, s, cp, "running", std.sys.Clock.now() - started)
+        periodic_backup(s, cp)
         return
     }
     receipt_file(s, cp)?
@@ -48,6 +50,7 @@ priv fn run_one(mut s: Store, job: Job)
     accept_batch(batch, job, plan, mut s, mut cp)?
     receipt_file(s, cp)?
     report(job, s, cp, "running", std.sys.Clock.now() - started)
+    periodic_backup(s, cp)
 }
 
 priv fn slot_tick(s: Store, me: Member, slot: u64) -> i64
@@ -67,7 +70,8 @@ priv fn slot_tick(s: Store, me: Member, slot: u64) -> i64
             if !ready && known && done { return 185 }
         }
         let grant = Grant { index: i, owner: me.id.clone(), boot: me.boot.clone(), epoch: a.epoch, head: a.head.clone() }
-        let st = Store { preview: s.preview, monitor: true, dir, client: s.client.clone(), key: s.key.clone(), version: .None, grant: .Some(move grant) }
+        let st = Store { object_client: s.object_client.clone(), cache_root: s.cache_root.clone(), checkpoint_every: a.spec.checkpoint_every,
+            preview: s.preview, monitor: true, dir, client: s.client.clone(), key: s.key.clone(), version: .None, grant: .Some(move grant) }
         let job = a.spec.clone()
         for k in 0..job.stages.len() {
             if k < a.levels.len() { job.stages[k].instances = a.levels[k].scale.goal }

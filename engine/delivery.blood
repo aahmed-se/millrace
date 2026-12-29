@@ -37,7 +37,7 @@ priv fn recover(j: Job, plan: Plan, mut s: Store, mut cp: Checkpoint)
     fails { Fault }
 {
     if cp.pending is .Some(b) {
-        let next = advance(j, plan, b, cp, s.monitor, s.preview, mut s.trace, mut s.window_us)?
+        let next = advance(j, plan, b, cp, mut s)?
         commit(mut s, next)?
         cp = move next
     }
